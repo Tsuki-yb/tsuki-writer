@@ -23,7 +23,7 @@ RELEASE = f"{APP}-{__version__}"
 EXAMPLES = ("示例.md", "矢量测试图.svg", "左页_表格与矢量图.paperplot")
 SOURCE_DIRS = ("docs", "examples", "packaging", "tests", "tools", "wordplotter")
 SOURCE_FILES = (
-    ".gitignore", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "requirements.txt",
+    ".gitignore", ".github/workflows/release-windows.yml", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "requirements.txt",
     "requirements-dev.txt", "requirements-win-build.txt", "启动月书.cmd", "启动纸迹.cmd",
 )
 
