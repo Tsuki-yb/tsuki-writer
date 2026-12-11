@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="76mm" height="37mm" viewBox="0 0 76 37">
+  <title>山间日出 · 单线矢量示例</title>
+  <g fill="none" stroke="#194d3d" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="55" cy="11" r="6"/>
+    <path d="M 3 28 L 21 9 L 31 20 L 40 13 L 68 29"/>
+    <path d="M 15 15 L 21 9 L 26 15 L 22 14 L 19 17 Z"/>
+    <path d="M 3 31 C 18 26 28 35 45 30 S 65 30 73 32"/>
+    <path d="M 9 35 Q 22 31 34 35 T 66 35"/>
+  </g>
+</svg>

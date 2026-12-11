@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>Tsuki Writer</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3e517c"/>
+      <stop offset="1" stop-color="#1c2948"/>
+    </linearGradient>
+    <linearGradient id="moon" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe3ab"/>
+      <stop offset="1" stop-color="#efbc71"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="46" height="46" rx="11" fill="url(#tile)" stroke="#8093bc" stroke-width="1.5"/>
+  <path d="M20.8 8.8a15.5 15.5 0 1 0 17 22.2A14 14 0 0 1 20.8 8.8Z" fill="url(#moon)"/>
+  <g transform="translate(30.5 22) rotate(45)">
+    <path d="M-4-7H4L5 0 0 8-5 0Z" fill="#f5f7ff"/>
+    <path d="M0 1V8" stroke="#263555" stroke-width="1.5"/>
+    <circle cy="0.5" r="1.4" fill="#263555"/>
+  </g>
+</svg>
