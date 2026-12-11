@@ -81,7 +81,7 @@ def archive_source(output: Path) -> Path:
     for directory in SOURCE_DIRS:
         for path in (ROOT / directory).rglob("*"):
             relative = path.relative_to(ROOT)
-            if path.is_file() and path.suffix.lower() not in {".pyc", ".pyo"} and all(
+            if path.is_file() and path.suffix.lower() not in {".pyc", ".pyo", ".gfont", ".psf", ".twfont"} and all(
                 part != "__pycache__" and not part.startswith(".") for part in relative.parts
             ):
                 files.append(path)

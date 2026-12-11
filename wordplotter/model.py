@@ -12,6 +12,12 @@ START_CORNERS = ("auto", "top_left", "top_right", "bottom_right", "bottom_left")
 
 
 @dataclass(frozen=True)
+class FontGlyph:
+    strokes: Strokes
+    advance_em: float
+
+
+@dataclass(frozen=True)
 class VectorShape:
     width_mm: float
     height_mm: float

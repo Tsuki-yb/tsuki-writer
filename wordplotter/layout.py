@@ -13,7 +13,9 @@ from math import ceil, cos, isfinite, radians, sin
 from pathlib import Path
 from random import Random
 
-from .model import Page, PageItem, Stroke, Strokes, VectorShape, rotate_page, with_start_corner
+from .model import FontGlyph, Page, PageItem, Stroke, Strokes, VectorShape, rotate_page, with_start_corner
+
+GlyphProvider = Callable[[str], Strokes | FontGlyph | None]
 
 
 MAX_LINES_PER_PAGE = 200
@@ -655,14 +657,15 @@ def _wide(char: str) -> bool:
     return unicodedata.east_asian_width(char) in {"F", "W"}
 
 
-def _glyph_shape(char: str, size: float, glyph_provider: Callable[[str], Strokes | None],
-                 warnings: list[str]) -> VectorShape:
-    strokes = glyph_provider(char)
+def _glyph_shape(char: str, size: float, glyph_provider: GlyphProvider, warnings: list[str]) -> VectorShape:
+    letter = glyph_provider(char)
+    strokes = letter.strokes if isinstance(letter, FontGlyph) else letter
     if not strokes or not any(strokes):
         warnings.append(f"Missing glyph for {char!r} (U+{ord(char):04X}).")
         strokes = _PLACEHOLDER
     left, top, right, bottom = _bounds(strokes)
-    advance = size * (1 if _wide(char) else max(0.35, min(1, right)))
+    width = max(right, letter.advance_em) if isinstance(letter, FontGlyph) else (1 if _wide(char) else right)
+    advance = size * max(.35, min(1, width))
     shape = VectorShape(advance, size, _transform(strokes, size, 0, 0))
     if left >= 0 and top >= 0 and right <= 1 and bottom <= 1:
         return shape
@@ -687,7 +690,7 @@ _NO_LINE_END = frozenset("（【《〈〔［｛「『“‘")
 
 
 def _shaped_tokens(block: Block, base_size: float, settings: LayoutSettings,
-                   glyph_provider: Callable[[str], Strokes | None], warnings: list[str],
+                   glyph_provider: GlyphProvider, warnings: list[str],
                    rng: Random, width: float, height: float) -> Iterator[tuple[tuple[VectorShape, ...] | None, str, str]]:
     strength = min(settings.naturalness, 1)
     word: list[tuple[str, VectorShape]] = []
@@ -735,7 +738,7 @@ def _shaped_tokens(block: Block, base_size: float, settings: LayoutSettings,
 
 
 def _tokens(block: Block, base_size: float, settings: LayoutSettings,
-            glyph_provider: Callable[[str], Strokes | None], warnings: list[str],
+            glyph_provider: GlyphProvider, warnings: list[str],
             rng: Random, width: float, height: float) -> Iterator[tuple[VectorShape, ...] | None]:
     pending: list[VectorShape] = []
     trailing = ""
@@ -804,7 +807,7 @@ def _justify(line: list[tuple[float, VectorShape]], extra: float, spacing: float
     return expanded
 
 
-def _block_lines(block: Block, settings: LayoutSettings, glyph_provider: Callable[[str], Strokes | None],
+def _block_lines(block: Block, settings: LayoutSettings, glyph_provider: GlyphProvider,
                  warnings: list[str], rng: Random, width: float, height: float):
     if block.drawing is not None:
         shape = _fit_shape(block.drawing, width, height)
@@ -829,7 +832,7 @@ def _block_lines(block: Block, settings: LayoutSettings, glyph_provider: Callabl
         yield line, line_height, offset
 
 
-def _cell_ink(cell: TableCell, settings: LayoutSettings, glyph_provider: Callable[[str], Strokes | None],
+def _cell_ink(cell: TableCell, settings: LayoutSettings, glyph_provider: GlyphProvider,
               warnings: list[str], rng: Random, width: float, height: float) -> VectorShape:
     strokes: list[Stroke] = []
     bottom = 0.0
@@ -857,7 +860,7 @@ def _table_borders(edges: dict[tuple[bool, float], list[tuple[float, float]]]) -
             yield ((fixed, start), (fixed, end)) if vertical else ((start, fixed), (end, fixed))
 
 
-def _table_fragments(table: WordTable, settings: LayoutSettings, glyph_provider: Callable[[str], Strokes | None],
+def _table_fragments(table: WordTable, settings: LayoutSettings, glyph_provider: GlyphProvider,
                      warnings: list[str], rng: Random, width: float, height: float,
                      first_height: float) -> Iterator[VectorShape | None]:
     """Yield table fragments separated by page breaks."""
@@ -962,7 +965,7 @@ def _table_fragments(table: WordTable, settings: LayoutSettings, glyph_provider:
 
 
 def layout_document(document: DocumentInput, settings: LayoutSettings,
-                    glyph_provider: Callable[[str], Strokes | None]) -> LayoutResult:
+                    glyph_provider: GlyphProvider) -> LayoutResult:
     """Build the same bounded, y-down stroke pages for preview and plotting."""
     width, height = settings._printable_size_mm()
     pitch = settings.line_pitch_mm

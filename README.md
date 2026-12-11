@@ -43,7 +43,7 @@ python -m venv .venv
 | 纯文本与 Markdown | `#` 标题，`$…$` 行内公式，`$$…$$` 独立公式。支持分式、根式、上下标和常见数学符号。 |
 | 矢量与手绘 | 在画布中组合图形、鼠标手绘，或导入 [SVG 示例](examples/矢量测试图.svg)。附加图形可编辑、排序并导出为 SVG。 |
 | 化学图 | 输入 SMILES，或导入 ChemDraw 等工具导出的 `.mol`。RDKit 在本机生成键线、元素符号和电荷，可随页面一起书写。 |
-| 笔画字体 | 内置标准、紧凑、舒展和右倾四种单线字形风格。 |
+| 笔画字体 | 内置四种单线字形风格。可导入字体集、预览缺字，并从手写采样创建自己的字体。 |
 
 Word 按月书的纸面尺寸重新排版。位图、EMF/WMF、SmartArt、图表、复杂填充和部分公式可能略过或降级，导入提示会列出相关内容。实际书写采用预览里的笔画。SVG 导入读取路径与支持的形状，跳过脚本和外部资源。
 
@@ -57,6 +57,25 @@ Word 按月书的纸面尺寸重新排版。位图、EMF/WMF、SmartArt、图表
 ```
 
 第一行生成乙酸结构，第二行把输入的反应物和产物排成可逆反应图。`.` 分隔同侧组分，`>>` 分隔两侧，`eq` 表示可逆箭头。需要在 Word 中直接看到结构图时，可先从月书导出所选图形的 SVG，再在 Word 中插入。
+
+## 导入字体和制作个人字库
+
+以下字库功能对应月书 0.2.1。
+
+1. 在「笔画字体 → 管理字库 → 导入字体集」可多选明文 v3 `.gfont`、penplot `.psf`、月书 `.twfont`，或含 `character` 和 `medians` 字段的逐行 JSON 中轴数据。用「预览当前字库」检查导入字形、内置补字和仍缺失的字符。
+2. 在「管理字库 → 学习我的笔迹」打开方格，用鼠标或手写板写至少 3 个不同的字。点右侧推荐字或已采样字可快速切换，按 `Ctrl+Enter` 可保存并写下一个。中文和拉丁字母分别学习，混排时可以各采一些样本。
+3. 点击「生成并使用」。月书保留采样字的笔顺，用可靠的笔段与有效样本估计宽高、重心和倾斜，再调整未采样字的内置笔画。可继续补写和重写。把「自然笔迹」设为 0 可按字库中的线形走笔。采样、学习和预览都在本机完成。
+4. 使用「导出当前字库」保存 `.twfont`。重新训练会生成新的字库版本，已保存的项目仍使用它记录的字库指纹。换电脑打开项目时，可用「重新关联当前字库」选取原文件，校验字库版本后恢复排版。需要分享字体时，请保留上游声明并遵守相应许可。
+
+LaTeX 与 Word 公式的数学符号仍使用内置笔画。普通 TTF/OTF 字体需要先转换为适合走笔的单线格式。
+
+### 更多字体来源
+
+| 用途 | 来源与使用方法 |
+| --- | --- |
+| 中文文楷、黑体和拉丁手写体 | 下载 `open-wenkai-stroke.psf`、`open-hei-stroke.psf` 或 `open-caveat-stroke.psf` 后直接导入。三套字库按 SIL OFL 1.1 发布。 [penplot 字库](https://github.com/jiangmuran/penplot/tree/main/fonts) |
+| 简体与繁体字形 | 从 AnimCJK 下载 `graphicsZhHans.txt` 或 `graphicsZhHant.txt`，选择中轴数据文件导入。 [AnimCJK](https://github.com/parsimonhi/animCJK) |
+| 拉丁和工程符号 | Relief SingleLine 提供开放路径的拉丁字形，NormStroke 提供单线工程字母与符号。选取单线路径转换成笔画字库后使用。 [Relief SingleLine](https://github.com/isdat-type/Relief-SingleLine/tree/main/fonts/open_svg) · [NormStroke](https://github.com/octycs/norm-stroke) |
 
 ## 设备通信与兼容性
 

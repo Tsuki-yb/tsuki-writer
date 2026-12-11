@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Literal
 from .font import FONT_PRESETS
 from .layout import MAX_LINES_PER_PAGE, Block, DocumentInput, LayoutSettings, Span, TableCell, WordTable
 from .model import DEFAULT_PEN_LIFT_MM, MAX_PEN_LIFT_MM, START_CORNERS, Page, Point, VectorShape
+from .stroke_fonts import FontRef
 
 if TYPE_CHECKING:
     from .grbl import GrblConfig
@@ -44,9 +45,10 @@ class ProjectState:
     feed_mm_min: int = 4000
     pen_lift_mm: float = DEFAULT_PEN_LIFT_MM
     layout_moves: tuple[PageMove, ...] = ()
+    font_ref: FontRef | None = None
 
 
-_VERSION = 2
+_VERSION = 3
 _MAX_PROJECT_BYTES = 16 * 1024 * 1024
 _MAX_JSON_DEPTH = 24
 _MAX_JSON_MARKS = 1_500_000
@@ -65,7 +67,7 @@ _LIMITS = {
 }
 _FIELDS = {
     cls: tuple(field.name for field in fields(cls))
-    for cls in (ProjectState, PageMove, DocumentInput, Block, Span, VectorShape, LayoutSettings, TableCell, WordTable)
+    for cls in (ProjectState, PageMove, DocumentInput, Block, Span, VectorShape, LayoutSettings, TableCell, WordTable, FontRef)
 }
 _MARGIN_FIELDS = ("margin_left_mm", "margin_top_mm", "margin_right_mm", "margin_bottom_mm")
 
@@ -305,8 +307,12 @@ def _settings(value) -> LayoutSettings:
 
 
 def _project(value) -> ProjectState:
-    data = _record(value, ProjectState, "project", {"pen_lift_mm": DEFAULT_PEN_LIFT_MM, "layout_moves": ()})
+    data = _record(value, ProjectState, "project", {"pen_lift_mm": DEFAULT_PEN_LIFT_MM, "layout_moves": (), "font_ref": None})
     budget = _Budget()
+    reference = data["font_ref"]
+    if reference is not None:
+        reference = _record(reference, FontRef, "font_ref")
+        reference = FontRef(reference["key"], budget.string(reference["name"], "font_ref.name"))
     drawings = _array(data["drawings"], "drawings")
     names = _array(data["drawing_names"], "drawing_names")
     if len(drawings) != len(names):
@@ -344,6 +350,7 @@ def _project(value) -> ProjectState:
         feed_mm_min=_integer(data["feed_mm_min"], "feed_mm_min", 1),
         pen_lift_mm=pen_lift,
         layout_moves=tuple(positions),
+        font_ref=reference,
     )
 
 
@@ -352,9 +359,12 @@ def _file_size_error() -> ValueError:
 
 
 def save_project(path: str | Path, state: ProjectState) -> None:
-    """Validate and atomically save a version 2 UTF-8 project."""
+    """Validate and atomically save a UTF-8 project."""
     target = Path(path)
-    payload = {"version": _VERSION, **vars(_project(state))}
+    validated = _project(state)
+    payload = {"version": _VERSION if validated.font_ref else 2, **vars(validated)}
+    if not validated.font_ref:
+        payload.pop("font_ref")
     encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=vars)
     temporary = None
     try:
@@ -426,8 +436,8 @@ def load_project(path: str | Path) -> ProjectState:
     if not isinstance(payload, dict):
         raise ValueError("Project JSON must contain an object.")
     version = payload.pop("version", None)
-    if type(version) is not int or version not in (1, _VERSION):
-        raise ValueError(f"Expected project version 1 or {_VERSION}, got {version!r}.")
+    if type(version) is not int or version not in (1, 2, _VERSION):
+        raise ValueError(f"Expected project version 1, 2 or {_VERSION}, got {version!r}.")
     return _project(payload)
 
 

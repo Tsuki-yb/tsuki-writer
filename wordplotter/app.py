@@ -4,15 +4,16 @@ from pathlib import Path
 from threading import Event
 from typing import Callable
 
-from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QSize, QStandardPaths, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QFontDatabase, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenuBar, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMenuBar, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .font import FONT_PRESETS, glyph
+from .font_dialog import FontPreviewDialog, HandwritingDialog
 from .grbl import GrblCancelled, GrblConfig, PlotPhase, jog_xy, list_ports, query_controller, stream_page
 from .layout import (
     MAX_LINES_PER_PAGE, Block, DocumentInput, LayoutResult, LayoutSettings, document_summary_text,
@@ -24,6 +25,7 @@ from .model import (
 from .molecule import DEFAULT_SIZE_MM, MAX_SIZE_MM, MIN_SIZE_MM, molecule_shape
 from .project import PageMove, ProjectState, export_pages, load_project, page_layout_key, save_project
 from .svg_import import import_svg
+from .stroke_fonts import FontLibrary, FontRef, import_font, save_font
 from .vector_editor import VectorEditorDialog
 from .vectors import shape_paths
 from .widgets import (
@@ -35,6 +37,7 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 STYLE = Path(__file__).with_name("workbench.qss")
 ASSETS = Path(__file__).with_name("assets")
 BRAND_ICON = ASSETS / "tw-mark.svg"
+FONT_FILE_FILTER = "单线字库 (*.gfont *.psf *.twfont *.jsonl *.txt)"
 PAPER_PRESETS = (
     ("15×18.3 cm · 25 行", (150, 183, 25)),
     ("A5 · 148×210 mm", (148, 210, 0)),
@@ -173,8 +176,12 @@ def page_corner(page: Page) -> str:
 
 
 class Workbench(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, fonts_path: Path | None = None):
         super().__init__()
+        if fonts_path is None:
+            data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
+            fonts_path = Path(data) / "TsukiWriter" / "fonts"
+        self.font_library = FontLibrary(fonts_path)
         self.setWindowTitle("月书 · Tsuki Writer")
         self.brand_icon = QIcon(str(BRAND_ICON))
         self.setWindowIcon(self.brand_icon)
@@ -503,11 +510,34 @@ class Workbench(QMainWindow):
         self.seed.setRange(0, 999999)
         self.seed.setValue(42)
         self.font_preset = QComboBox()
+        self.font_preset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.font_preset.setMinimumContentsLength(6)
         for key, title in FONT_PRESETS:
             self.font_preset.addItem(title, key)
-        self.font_preset.setToolTip("改变单线字形风格，不使用轮廓字体的双线描边。")
+        for reference in self.font_library.entries():
+            self.font_preset.addItem(reference.name, reference)
+        self._label_font_versions()
+        self.font_preset.setToolTip("选择内置、导入或学习生成的单线字库。")
         self.font_preset.currentIndexChanged.connect(self._schedule)
+        font_button = button("管理字库")
+        menu = QMenu(font_button)
+        menu.addAction("导入字体集…", self._import_font)
+        relink = menu.addAction("重新关联当前字库…", self._relink_font)
+        menu.addAction("学习我的笔迹…", self._learn_font)
+        menu.addSeparator()
+        edit_font = menu.addAction("补写或重写采样字…", lambda: self._learn_font(existing=True))
+        preview = menu.addAction("预览当前字库…", self._preview_font)
+        export_font = menu.addAction("导出当前字库…", self._export_font)
+
+        def update_font_menu():
+            selected = isinstance(self.font_preset.currentData(), FontRef)
+            for action in (relink, edit_font, preview, export_font):
+                action.setEnabled(selected)
+
+        menu.aboutToShow.connect(update_font_menu)
+        font_button.setMenu(menu)
         type_form.addRow("笔画字体", self.font_preset)
+        type_form.addRow(font_button)
         for name, widget in (("正文字高", self.body_size), ("标题字高", self.heading_size),
                              ("字间距", self.letter_gap), ("自然笔迹", self.naturalness), ("随机种子", self.seed)):
             type_form.addRow(name, widget)
@@ -783,6 +813,7 @@ class Workbench(QMainWindow):
             source_label=self.source_name.text(), page_index=self.page_index,
             device_port=self._config().port, feed_mm_min=self.feed.value(),
             pen_lift_mm=self.pen_lift.value(),
+            font_ref=self._font_reference(),
             layout_moves=tuple(
                 PageMove(page_index, key, item_index, offset)
                 for (page_index, key), moves in sorted(self.layout_moves.items())
@@ -853,7 +884,7 @@ class Workbench(QMainWindow):
         self.respect_sizes.setChecked(settings.respect_docx_sizes)
         self.rotation.setCurrentIndex(max(0, self.rotation.findData(settings.rotation)))
         self.start_corner.setCurrentIndex(max(0, self.start_corner.findData(settings.start_corner)))
-        self.font_preset.setCurrentIndex(max(0, self.font_preset.findData(settings.font_preset)))
+        self._select_font(state.font_ref or settings.font_preset)
         independent_margins = False
         for field, widget in self.margin_controls.items():
             value = getattr(settings, field)
@@ -918,6 +949,136 @@ class Workbench(QMainWindow):
             self._update_actions()
         self.timer.start()
 
+    def _font_reference(self) -> FontRef | None:
+        selection = self.font_preset.currentData()
+        return selection if isinstance(selection, FontRef) else None
+
+    def _label_font_versions(self):
+        references = {index: self.font_preset.itemData(index) for index in range(len(FONT_PRESETS), self.font_preset.count())}
+        versions = {}
+        for reference in references.values():
+            versions[reference.name] = versions.get(reference.name, 0) + 1
+        for index, reference in references.items():
+            title = f"{reference.name} · {reference.key[:6]}" if versions[reference.name] > 1 else reference.name
+            self.font_preset.setItemText(index, title)
+
+    def _select_font(self, selection: FontRef | str):
+        if isinstance(selection, FontRef):
+            index = next((index for index in range(self.font_preset.count())
+                          if self.font_preset.itemData(index) == selection), -1)
+            if index < 0:
+                self.font_preset.addItem(selection.name, selection)
+                index = self.font_preset.count() - 1
+                self._label_font_versions()
+        else:
+            index = max(0, self.font_preset.findData(selection))
+        if self.font_preset.currentIndex() == index:
+            self._schedule()
+        else:
+            self.font_preset.setCurrentIndex(index)
+
+    def _register_font(self, loader):
+        self.document_job = self._submit("font", lambda report: self.font_library.add(loader()))
+        self.footer.setText("正在处理字库…")
+        self._update_actions()
+
+    def _import_font(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "导入字体集", "", FONT_FILE_FILTER)
+        if not paths:
+            return
+
+        def load_fonts(report):
+            references, failures = [], []
+            for filename in paths:
+                path = Path(filename)
+                try:
+                    references.append(self.font_library.add(import_font(path)))
+                except (OSError, ValueError) as error:
+                    failures.append(f"{path.name}\n{error}")
+            return references, failures
+
+        self.document_job = self._submit("font_import", load_fonts)
+        self.footer.setText(f"正在导入 {len(paths)} 套字库…")
+        self._update_actions()
+
+    def _relink_font(self):
+        expected = self._font_reference()
+        if expected is None:
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, f"重新关联「{expected.name}」", "", FONT_FILE_FILTER)
+        if not filename:
+            return
+
+        def match_font(report):
+            font = import_font(Path(filename))
+            if font.ref.key != expected.key:
+                raise ValueError(f"所选文件与「{expected.name}」的笔画版本不同。请选择原字库文件。")
+            self.font_library.add(font)
+
+        self.document_job = self._submit("font_relink", match_font)
+        self.footer.setText("正在核对项目字库版本…")
+        self._update_actions()
+
+    def _finish_font_import(self, references, failures):
+        distinct = tuple(dict.fromkeys(references))
+        if distinct:
+            known = {self.font_preset.itemData(index) for index in range(self.font_preset.count())}
+            for reference in distinct:
+                if reference not in known:
+                    self.font_preset.addItem(reference.name, reference)
+            self._label_font_versions()
+            self._select_font(distinct[0])
+            self.footer.setText(f"已导入 {len(distinct)} 套字库，已选中「{distinct[0].name}」。")
+        if failures:
+            message = f"已导入 {len(distinct)} 套字库，另有 {len(failures)} 个文件无法导入。"
+            self.footer.setText(message)
+            dialog = QMessageBox(QMessageBox.Icon.Warning, "字库导入结果", message, QMessageBox.StandardButton.Ok, self)
+            dialog.setDetailedText("\n\n".join(failures))
+            dialog.exec()
+
+    def _chosen_font(self):
+        reference = self._font_reference()
+        if reference is not None:
+            try:
+                return self.font_library.load(reference)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "无法打开字库", str(error))
+        return None
+
+    def _learn_font(self, *, existing=False):
+        font = self._chosen_font() if existing else None
+        if existing and (font is None or not font.personal):
+            if font is not None:
+                QMessageBox.information(self, "补写采样字", "请先选择一套通过「学习我的笔迹」生成的个人字库。")
+            return
+        dialog = HandwritingDialog(self, font)
+        if dialog.exec():
+            font = dialog.font
+            self._register_font(lambda: font)
+
+    def _preview_font(self):
+        font = self._chosen_font()
+        if font is not None:
+            example = " ".join(self.editor.toPlainText().split())[:64]
+            FontPreviewDialog(self, font, example).exec()
+
+    def _export_font(self):
+        font = self._chosen_font()
+        if font is None:
+            return
+        reference = self._font_reference()
+        path, _ = QFileDialog.getSaveFileName(self, "导出笔画字库", f"{reference.name}.twfont", "月书字库 (*.twfont)")
+        if path:
+            destination = Path(path)
+            if destination.suffix.casefold() != ".twfont":
+                destination = destination.with_name(destination.name + ".twfont")
+            try:
+                save_font(destination, font)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "字库导出失败", str(error))
+            else:
+                self.footer.setText(f"已导出字库「{font.name}」。")
+
     def _layout_settings(self):
         independent = self.margin_mode.currentIndex() == 1
         margins = {
@@ -929,7 +1090,7 @@ class Workbench(QMainWindow):
             body_size_mm=self.body_size.value(), heading_size_mm=self.heading_size.value(), line_gap_mm=self.line_gap.value(),
             respect_docx_sizes=self.respect_sizes.isChecked(), naturalness=self.naturalness.value() / 100,
             seed=self.seed.value(), char_spacing_mm=self.letter_gap.value(),
-            rotation=self.rotation.currentData(), font_preset=self.font_preset.currentData(),
+            rotation=self.rotation.currentData(), font_preset=self.font_preset.currentData() if not self._font_reference() else "standard",
             lines_per_page=self.lines_per_page.value() if self.line_mode.currentIndex() == 1 else 0,
             start_corner=self.start_corner.currentData(),
             **margins,
@@ -940,6 +1101,7 @@ class Workbench(QMainWindow):
             self.timer.start()
             return
         settings = self._layout_settings()
+        font_reference = self._font_reference()
         source = self.document
         text = self.editor.toPlainText()
         drawings = tuple(Block(drawing=drawing) for drawing in self.drawings)
@@ -950,7 +1112,9 @@ class Workbench(QMainWindow):
         def arrange(report):
             document = source if source is not None else parse_text(text)
             combined = DocumentInput(document.blocks + drawings, document.warnings)
-            result = layout_document(combined, settings, lambda char: glyph(char, settings.font_preset))
+            font = self.font_library.load(font_reference) if font_reference else None
+            provider = font.layout_glyph if font else lambda char: glyph(char, settings.font_preset)
+            result = layout_document(combined, settings, provider)
             return settings, result, tuple(page_layout_key(page) for page in result.pages)
 
         self._submit("layout", arrange)
@@ -982,6 +1146,18 @@ class Workbench(QMainWindow):
             self.document_job = None
             drawing, name = value
             self._append_drawing(drawing, name)
+        elif kind == "font":
+            self.document_job = None
+            self._select_font(value)
+        elif kind == "font_import":
+            self.document_job = None
+            self._finish_font_import(*value)
+        elif kind == "font_relink":
+            self.document_job = None
+            was_dirty = self.project_dirty
+            self._schedule()
+            if not was_dirty:
+                self._mark_saved()
         elif kind == "export":
             self.export_job = None
             destination = value[0].parent if value else ""
@@ -1025,12 +1201,13 @@ class Workbench(QMainWindow):
             self._show_page()
             self.geometry_note.setText("排版失败")
             self.footer.setText(detail)
-        elif kind in {"import", "svg", "molecule"}:
+        elif kind in {"import", "svg", "molecule", "font", "font_import", "font_relink"}:
             self.document_job = None
             if kind == "import":
                 self.source_name.setText("导入失败")
             self.footer.setText(detail)
-            QMessageBox.warning(self, "化学结构未导入" if kind == "molecule" else "导入失败", detail)
+            title = {"molecule": "化学结构未导入", "font": "字体集未保存", "font_relink": "字库未关联"}.get(kind, "导入失败")
+            QMessageBox.warning(self, title, detail)
         elif kind == "export":
             self.export_job = None
             QMessageBox.warning(self, "导出未完成", detail)

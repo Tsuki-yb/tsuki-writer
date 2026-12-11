@@ -17,6 +17,7 @@ from .font import glyph
 from .layout import LayoutSettings, layout_document, read_document
 from .molecule import molecule_shape
 from .project import export_pages, load_project
+from .stroke_fonts import FontLibrary, import_font, make_font, save_font
 from .svg_import import import_svg
 
 
@@ -55,6 +56,20 @@ def run(report: Path) -> int:
 
         with TemporaryDirectory(dir=report.parent, prefix="tw-self-test-") as temporary:
             root = Path(temporary)
+            samples = {char: tuple(tuple((.10 + .68 * x, .10 + .75 * y) for x, y in stroke)
+                                   for stroke in glyph(char)) for char in "日月木"}
+            personal = make_font("测试笔迹", samples, personal=True)
+            font_path = root / "personal.twfont"
+            save_font(font_path, personal)
+            library = FontLibrary(root / "fonts")
+            restored = library.load(library.add(import_font(font_path)))
+            if restored.ref != personal.ref or restored.style_revision != 2 or restored.resolve("国")[1] != "learned":
+                raise RuntimeError("The portable personal stroke font did not round-trip")
+            medians = root / "graphics.jsonl"
+            medians.write_text(json.dumps({"character": "中", "medians": [[[512, 800], [512, 80]]]}) + "\n",
+                               encoding="utf-8")
+            if import_font(medians).resolve("中")[1] != "font":
+                raise RuntimeError("The median stroke font could not be imported")
             path = root / "试写.docx"
             docx = Document()
             docx.add_heading("月书测试", level=1)
@@ -65,7 +80,7 @@ def run(report: Path) -> int:
             table.cell(1, 1).text = "乙酸"
             docx.save(path)
             document = read_document(path)
-            layout = layout_document(document, LayoutSettings(), glyph)
+            layout = layout_document(document, LayoutSettings(), restored.layout_glyph)
             if not layout.pages or layout.warnings:
                 raise RuntimeError(f"Word layout failed: {layout.warnings}")
             svg, *_ = export_pages(layout.pages, root / "svg", "svg")
@@ -74,7 +89,8 @@ def run(report: Path) -> int:
                 raise RuntimeError("The layout did not export drawing commands")
         window.close()
         app.processEvents()
-        result.update(ok=True, pages=len(layout.pages), strokes=sum(len(page.strokes) for page in layout.pages))
+        result.update(ok=True, pages=len(layout.pages), strokes=sum(len(page.strokes) for page in layout.pages),
+                      personal_font_samples=len(samples))
     except Exception:
         result["error"] = traceback.format_exc()
     report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

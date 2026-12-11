@@ -9,6 +9,9 @@ build/
 dist/
 *.egg-info/
 *.gcode
+*.gfont
+*.psf
+*.twfont
 *.log
 *.tmp
 .env

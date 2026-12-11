@@ -88,7 +88,7 @@ def test_layout_moves_round_trip_with_their_page_and_item_identity(tmp_path, sta
     (b"[]", "must contain an object"),
     (b"{}", "Expected project version 1"),
     (b'{"version":true}', "Expected project version 1"),
-    (b'{"version":3}', "Expected project version 1"),
+    (b'{"version":4}', "Expected project version 1"),
     (b'{"version":1,"version":2}', "Duplicate field"),
     (b'{"version":1,"text":NaN}', "Invalid JSON number"),
     (b"[" * 25 + b"]" * 25, "nesting depth"),
