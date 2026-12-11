@@ -14,7 +14,7 @@
 
 ## 安装
 
-在仓库的 **Releases** 中选择最新的 Windows x64 安装包。安装包适用于 Windows 10 1809 或更新版本及 Windows 11 x64，按当前用户安装，自带运行环境。安装完毕后，在开始菜单搜索 **Tsuki Writer**。可在 Windows 的「已安装的应用」中卸载。
+安装包适用于 Windows 10 1809 或更新版本及 Windows 11 x64，按当前用户安装，自带运行环境。安装完毕后，在开始菜单搜索 **Tsuki Writer**。可在 Windows 的「已安装的应用」中卸载。 [下载 Windows x64 安装包](https://github.com/Tsuki-yb/tsuki-writer/releases/latest)
 
 从源码启动需要 64 位 Python，发布构建使用 Python 3.13。以下命令在仓库根目录运行。
 
