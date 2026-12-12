@@ -1,5 +1,7 @@
 """Import, store and learn single-line font sets without a network service."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from hashlib import sha256
@@ -13,7 +15,9 @@ from unicodedata import category, east_asian_width
 
 from .font import glyph, load_gfont
 from .handwriting import HandwritingStyle, learn_style
+from .ink_composer import InkComposer
 from .model import FontGlyph, Strokes
+from .writer_model import WriterModel
 
 
 _MAX_BYTES = 48 * 1024 * 1024
@@ -166,11 +170,35 @@ class StrokeFont:
     notice: str = ""
     advances: dict[str, float] = field(default_factory=dict)
     style_revision: int = 1
+    original_chars: str = ""
+    assisted_chars: str = ""
+    donor_chars: dict[str, str] = field(default_factory=dict)
+    writer_model: WriterModel | None = None
+    references: dict[str, Strokes] = field(default_factory=dict)
 
     @cached_property
     def ref(self) -> FontRef:
-        payload = _json([self.style_revision, self.personal, self.glyphs, self.advances])
+        if self.writer_model is not None:
+            # The optional preview inventory does not affect any rendered character.
+            payload = [self.style_revision, self.writer_model.to_dict(), self.references]
+            return FontRef(sha256(_json(payload)).hexdigest(), self.name)
+        fields = [self.style_revision, self.personal, self.glyphs, self.advances]
+        if self.style_revision >= 3:
+            fields.append(self.original_chars)
+        if self.style_revision >= 4:
+            fields.append(self.assisted_chars)
+        if self.style_revision >= 5:
+            fields.append(self.donor_chars)
+        payload = _json(fields)
         return FontRef(sha256(payload).hexdigest(), self.name)
+
+    @property
+    def sample_glyphs(self) -> dict[str, Strokes]:
+        if not self.personal:
+            return {}
+        if self.style_revision == 6:
+            return dict(self.references)
+        return {char: self.glyphs[char] for char in self.original_chars} if self.style_revision >= 3 else dict(self.glyphs)
 
     @cached_property
     def styles(self) -> dict[bool, _Style | HandwritingStyle]:
@@ -179,12 +207,25 @@ class StrokeFont:
         return {wide: learner((char, strokes) for char, strokes in self.glyphs.items()
                               if (east_asian_width(char) in {"F", "W"}) == wide) for wide in (True, False)}
 
+    @cached_property
+    def _predict(self):
+        return lru_cache(maxsize=768)(self.writer_model.render)
+
     def resolve(self, char: str) -> tuple[Strokes | None, str]:
+        if self.style_revision == 6:
+            if char.isspace():
+                return (), "space"
+            strokes = self._predict(char)
+            return (strokes, "styled") if strokes else (None, "missing")
         strokes = self.glyphs.get(char)
         if strokes:
+            if self.style_revision >= 3 and char not in self.original_chars:
+                return strokes, "assisted" if char in self.assisted_chars else "generated"
             return strokes, "sample" if self.personal else "font"
+        if self.style_revision == 5:
+            return ((), "space") if char.isspace() else (None, "missing")
         base = glyph(char)
-        if base and self.personal and char.isalnum():
+        if base and self.personal and self.style_revision < 3 and char.isalnum():
             style = self.styles[east_asian_width(char) in {"F", "W"}]
             if not style.is_neutral:
                 return style.apply(base), "learned"
@@ -193,14 +234,82 @@ class StrokeFont:
     def strokes(self, char: str) -> Strokes | None:
         return self.resolve(char)[0]
 
+    @cached_property
+    def _handwriting_em(self) -> tuple[float, float, float]:
+        if self.style_revision == 5:
+            # Calibrate to the capture cell from the writer's own ink. Keep
+            # aspect ratio, relative sizes, and the original portable samples.
+            boxes = [_ink_bounds(strokes) for char, strokes in self.sample_glyphs.items()
+                     if char.isalnum() and east_asian_width(char) in {"F", "W"}]
+            rows = [(max(r-l, b-t), (r+l)/2, (b+t)/2) for l, t, r, b in boxes if min(r-l, b-t) >= .14]
+            if len(rows) < MIN_SAMPLES:
+                return 1., 0., 0.
+            extent, x, y = map(median, zip(*rows))
+            gain = _limit(.78 / extent, .8, 1.9)
+            return gain, .5 - gain * x, .5 - gain * y
+        measurements = []
+        for char, sample in self.sample_glyphs.items():
+            if not char.isalnum() or east_asian_width(char) not in {"F", "W"}:
+                continue
+            reference = glyph(char)
+            if not reference:
+                continue
+            left, top, right, bottom = _ink_bounds(sample)
+            x0, y0, x1, y1 = _ink_bounds(reference)
+            if min(right - left, bottom - top, x1 - x0, y1 - y0) < .20:
+                continue
+            ratio = min((x1 - x0) / (right - left), (y1 - y0) / (bottom - top))
+            measurements.append((ratio, (left + right) / 2, (top + bottom) / 2,
+                                 (x0 + x1) / 2, (y0 + y1) / 2))
+        if len(measurements) < MIN_SAMPLES:
+            return 1., 0., 0.
+        gain, x, y, ref_x, ref_y = map(median, zip(*measurements))
+        gain = _limit(gain, .8, 1.9)
+        return gain, ref_x - gain * x, ref_y - gain * y
+
+    @cached_property
+    def _model_em(self):
+        # A writer may fill half of a mouse capture cell and most of a paper
+        # cell. Size typeset text in ems using a single similarity per script.
+        # Keep relative glyph sizes, internal proportions, and Latin baselines.
+        frames = {}
+        for wide, anchors in ((True, "中日永木国田"), (False, "Hamngo")):
+            measurements = []
+            for c in anchors:
+                sample = self._predict(c)
+                neutral = glyph(c)
+                if sample and neutral:
+                    l, t, r, b = _ink_bounds(sample)
+                    x, y, u, v = _ink_bounds(neutral)
+                    extent = max(r-l, b-t)
+                    if extent > .01:
+                        measurements.append((max(u-x, v-y)/extent, (l+r)/2, (t+b)/2, (x+u)/2, (y+v)/2))
+            if measurements:
+                scale, cx, cy, base_x, base_y = map(median, zip(*measurements))
+                scale = _limit(scale, .55, 3.)
+                frames[wide] = scale, base_x - scale*cx, base_y - scale*cy
+        return frames
+
     def layout_glyph(self, char: str) -> Strokes | FontGlyph | None:
         strokes = self.strokes(char)
+        if strokes is None and self.style_revision in (5, 6):
+            return FontGlyph((), 1. if east_asian_width(char) in {"F", "W"} else .55)
+        if strokes:
+            gain, dx, dy = 1., 0., 0.
+            wide = east_asian_width(char) in {"F", "W"}
+            if self.style_revision == 6:
+                gain, dx, dy = self._model_em.get(wide, (1., 0., 0.))
+            elif self.style_revision in (4, 5) and char in self.glyphs and char.isalnum() and wide:
+                gain, dx, dy = self._handwriting_em
+            if (gain, dx, dy) != (1., 0., 0.):
+                strokes = _fit_em(tuple(tuple((gain * x + dx, gain * y + dy) for x, y in stroke) for stroke in strokes))
         width = self.advances.get(char)
         return FontGlyph(strokes, width) if width is not None and strokes else strokes
 
 
 def make_font(name: str, glyphs: dict, *, personal: bool = False, notice: str = "", advances: dict | None = None,
-              style_revision: int | None = None) -> StrokeFont:
+              style_revision: int | None = None, original_chars: str = "", assisted_chars: str = "",
+              donor_chars: dict[str, str] | None = None) -> StrokeFont:
     if not isinstance(name, str):
         raise ValueError("缺少字库名称。")
     name = name.strip()
@@ -209,7 +318,7 @@ def make_font(name: str, glyphs: dict, *, personal: bool = False, notice: str = 
         raise ValueError("字库来源信息无效。")
     if style_revision is None:
         style_revision = 2 if personal else 1
-    if type(style_revision) is not int or style_revision not in (1, 2) or (style_revision == 2 and not personal):
+    if type(style_revision) is not int or style_revision not in (1, 2, 3, 4, 5) or (style_revision > 1 and not personal):
         raise ValueError("字库的笔迹学习版本无效。")
     if not isinstance(glyphs, dict) or len(glyphs) > _MAX_GLYPHS:
         raise ValueError("字库的字形数量超出上限。")
@@ -225,8 +334,9 @@ def make_font(name: str, glyphs: dict, *, personal: bool = False, notice: str = 
         if points > _MAX_POINTS:
             raise ValueError("字库的笔迹点数超出上限。")
         normalized[char] = strokes
-    if len(normalized) < (MIN_SAMPLES if personal else 1):
-        raise ValueError(f"个人字库至少需要 {MIN_SAMPLES} 个采样字。" if personal else "字体中没有可用笔画。")
+    minimum = MIN_SAMPLES if personal and style_revision < 5 else 1
+    if len(normalized) < minimum:
+        raise ValueError(f"个人字库至少需要 {minimum} 个采样字。" if personal else "字体中没有可用笔画。")
     if advances is None:
         advances = {}
     if not isinstance(advances, dict) or len(advances) > _MAX_GLYPHS:
@@ -236,7 +346,115 @@ def make_font(name: str, glyphs: dict, *, personal: bool = False, notice: str = 
         if char not in normalized or type(width) not in (float, int) or not 0 < width <= 1:
             raise ValueError("字宽须对应有效字形，并位于 0–1 的字格内。")
         widths[char] = max(.000001, round(width, 6))
-    return StrokeFont(name, normalized, personal, notice, widths, style_revision)
+    if style_revision >= 3:
+        if (not isinstance(original_chars, str) or not minimum <= len(original_chars) <= len(normalized)
+                or len(set(original_chars)) != len(original_chars)
+                or any(char not in normalized for char in original_chars)):
+            raise ValueError("独立手写字库需要标出原始采样字。")
+        original_chars = "".join(sorted(original_chars))
+    else:
+        original_chars = ""
+    if style_revision >= 4:
+        originals = set(original_chars)
+        if (not isinstance(assisted_chars, str) or len(assisted_chars) > len(normalized) - len(originals)
+                or len(set(assisted_chars)) != len(assisted_chars)
+                or any(char not in normalized or char in originals for char in assisted_chars)):
+            raise ValueError("部分学习字必须对应未采样的有效字形。")
+        assisted_chars = "".join(sorted(assisted_chars))
+    else:
+        assisted_chars = ""
+    if donor_chars is None:
+        donor_chars = {}
+    if not isinstance(donor_chars, dict):
+        raise ValueError("字形的笔迹来源无效。")
+    if style_revision == 5:
+        originals = set(original_chars)
+        if (assisted_chars or donor_chars.keys() != normalized.keys() - originals
+                or any(not isinstance(value, str) or not value or not set(value) <= originals
+                       for value in donor_chars.values())):
+            raise ValueError("重组字需要标出原始笔迹来源。")
+    elif donor_chars:
+        raise ValueError("此版本不支持重组字来源。")
+    return StrokeFont(name, normalized, personal, notice, widths, style_revision, original_chars, assisted_chars,
+                      dict(donor_chars))
+
+
+def compose_legacy_ink_font(source: StrokeFont, *, name: str | None = None,
+                            characters: str | None = None, progress=None) -> StrokeFont:
+    """Reproduce historic v5 assets for comparison with older releases."""
+    samples = source.sample_glyphs if source.personal else source.glyphs
+    if not samples:
+        raise ValueError("请先录入或导入至少一个原始字样。")
+    composer = InkComposer(samples)
+    inventory = characters if characters is not None else composer.candidates
+    target = tuple(dict.fromkeys(char for char in inventory if is_glyph_character(char)))
+    glyphs = dict(samples)
+    donors = {}
+    if progress:
+        progress(0, len(target))
+    for index, char in enumerate(target, 1):
+        if char not in glyphs:
+            strokes = composer.compose(char)
+            if strokes:
+                glyphs[char] = strokes
+                donors[char] = "".join(dict.fromkeys(composer.donors(char)))
+        if progress and (index % 128 == 0 or index == len(target)):
+            progress(index, len(target))
+    notice = "字形由原始笔迹及其部件组成。组字关系来自 Make Me a Hanzi 字典。"
+    if source.notice and source.style_revision != 5:
+        notice += "\n原字库说明：" + source.notice
+        if len(notice) > 32_768:
+            notice = source.notice
+    elif source.style_revision == 5:
+        notice = source.notice
+    advances = {char: width for char, width in source.advances.items() if char in samples}
+    return make_font(name or source.name, glyphs, personal=True, style_revision=5,
+                     original_chars="".join(samples), donor_chars=donors, advances=advances, notice=notice)
+
+
+def _model_font(name: str, references: dict[str, Strokes], model: WriterModel, preview_chars: str,
+                notice: str) -> StrokeFont:
+    FontRef("0" * 64, name)
+    if not isinstance(notice, str) or len(notice) > 32_768:
+        raise ValueError("字库来源信息无效。")
+    if (not isinstance(preview_chars, str) or len(preview_chars) > 128
+            or not all(is_glyph_character(c) for c in preview_chars)):
+        raise ValueError("风格字库的预览字符无效。")
+    preview = {}
+    for char in dict.fromkeys(preview_chars):
+        paths = model.render(char)
+        if paths:
+            preview[char] = paths
+    return StrokeFont(name, preview, personal=True, notice=notice, style_revision=6,
+                      original_chars="".join(sorted(references)), writer_model=model, references=references)
+
+
+def learn_personal_font(source: StrokeFont, *, name: str | None = None,
+                        characters: str | None = None, progress=None) -> StrokeFont:
+    """Fit a writer profile. Training ink is retained for editing, never used for rendering."""
+    references = source.sample_glyphs if source.personal else source.glyphs
+    if not references:
+        raise ValueError("请至少提供一个可用于学习的参考字。")
+    if progress:
+        progress(0, 2)
+    model = WriterModel.fit(references)
+    if progress:
+        progress(1, 2)
+    preview = dict.fromkeys(c for c in (characters if characters is not None else sorted(references))
+                            if is_glyph_character(c))
+    notice = "从参考字学习书写结构，按目标字符的内容骨架重新生成笔迹。"
+    if source.notice:
+        notice = source.notice if source.style_revision == 6 else (notice + "\n原字库说明：" + source.notice)
+        if len(notice) > 32_768:
+            notice = source.notice
+    font = _model_font(name or source.name, dict(references), model, "".join(list(preview)[:128]), notice)
+    if progress:
+        progress(2, 2)
+    return font
+
+
+# Existing Python clients pick up the same default as the desktop and MCP.
+compose_personal_font = learn_personal_font
 
 
 def _json(value) -> bytes:
@@ -249,10 +467,19 @@ def _load_twfont(path: Path) -> StrokeFont:
     except (RecursionError, ValueError) as error:
         raise ValueError(f"无法读取月书字库：{error}") from error
     if (not isinstance(value, dict) or value.get("format") != "tsuki-strokes"
-            or type(value.get("version")) is not int or value["version"] not in (1, 2)):
-        raise ValueError("需要月书笔画字库格式 v1 或 v2。")
+            or type(value.get("version")) is not int or value["version"] not in (1, 2, 3, 4, 5, 6)):
+        raise ValueError("需要月书笔画字库格式 v1–v6。")
+    if value["version"] == 6:
+        if value.get("personal") is not True or any(
+                key in value for key in ("glyphs", "donor_chars", "assisted_chars", "advances")):
+            raise ValueError("风格字库不能携带用于直接输出的字形。")
+        source = make_font(value.get("name"), value.get("references"), notice=value.get("notice", ""))
+        model = WriterModel.from_dict(value.get("model"))
+        return _model_font(source.name, source.glyphs, model, value.get("preview_chars", ""), source.notice)
     return make_font(value.get("name"), value.get("glyphs"), personal=value.get("personal", False),
-                     notice=value.get("notice", ""), advances=value.get("advances"), style_revision=value["version"])
+                     notice=value.get("notice", ""), advances=value.get("advances"), style_revision=value["version"],
+                     original_chars=value.get("original_chars", ""), assisted_chars=value.get("assisted_chars", ""),
+                     donor_chars=value.get("donor_chars", {}))
 
 
 def _median_strokes(medians) -> Strokes:
@@ -423,12 +650,23 @@ def import_font(path: Path) -> StrokeFont:
         return _load_twfont(path)
     if suffix in {".jsonl", ".txt"}:
         return _load_medians(path)
-    raise ValueError("请选择明文 v3 .gfont、penplot .psf、月书 .twfont 或含 medians 的 .jsonl/.txt。")
+    raise ValueError("请选择 v3/v5 .gfont、penplot .psf、月书 .twfont 或含 medians 的 .jsonl/.txt。")
 
 
 def save_font(path: Path, font: StrokeFont) -> None:
-    data = _json({"format": "tsuki-strokes", "version": font.style_revision, "name": font.name, "personal": font.personal,
-                  "notice": font.notice, "glyphs": font.glyphs, "advances": font.advances})
+    content = {"format": "tsuki-strokes", "version": font.style_revision, "name": font.name, "personal": font.personal,
+               "notice": font.notice, "glyphs": font.glyphs, "advances": font.advances}
+    if font.style_revision >= 3:
+        content["original_chars"] = font.original_chars
+    if font.style_revision >= 4:
+        content["assisted_chars"] = font.assisted_chars
+    if font.style_revision >= 5:
+        content["donor_chars"] = font.donor_chars
+    if font.style_revision == 6:
+        content = {"format": "tsuki-strokes", "version": 6, "name": font.name, "personal": True,
+                   "notice": font.notice, "references": font.references, "model": font.writer_model.to_dict(),
+                   "preview_chars": "".join(sorted(font.glyphs))}
+    data = _json(content)
     if len(data) > _MAX_BYTES:
         raise ValueError("保存后的字库超过 48 MiB。")
     temporary = None

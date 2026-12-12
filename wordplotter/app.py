@@ -1,11 +1,13 @@
+import json
 import os
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from typing import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QSize, QStandardPaths, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QFontDatabase, QIcon, QKeySequence
+from PySide6.QtGui import QAction, QFontDatabase, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMenuBar, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
@@ -13,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from .font import FONT_PRESETS, glyph
-from .font_dialog import FontPreviewDialog, HandwritingDialog
+from .font_dialog import FontPreviewDialog, HandwritingDialog, font_edition
 from .grbl import GrblCancelled, GrblConfig, PlotPhase, jog_xy, list_ports, query_controller, stream_page
 from .layout import (
     MAX_LINES_PER_PAGE, Block, DocumentInput, LayoutResult, LayoutSettings, document_summary_text,
@@ -25,7 +27,8 @@ from .model import (
 from .molecule import DEFAULT_SIZE_MM, MAX_SIZE_MM, MIN_SIZE_MM, molecule_shape
 from .project import PageMove, ProjectState, export_pages, load_project, page_layout_key, save_project
 from .svg_import import import_svg
-from .stroke_fonts import FontLibrary, FontRef, import_font, save_font
+from .stroke_fonts import FontLibrary, FontRef, import_font, learn_personal_font, make_font, save_font
+from .update_dialog import UpdateDialog
 from .vector_editor import VectorEditorDialog
 from .vectors import shape_paths
 from .widgets import (
@@ -182,6 +185,7 @@ class Workbench(QMainWindow):
             data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
             fonts_path = Path(data) / "TsukiWriter" / "fonts"
         self.font_library = FontLibrary(fonts_path)
+        self.font_editions = {}
         self.setWindowTitle("月书 · Tsuki Writer")
         self.brand_icon = QIcon(str(BRAND_ICON))
         self.setWindowIcon(self.brand_icon)
@@ -216,6 +220,7 @@ class Workbench(QMainWindow):
         self.pause: Event | None = None
         self.plot_phase: str = ""
         self.last_plot: PlotJob | None = None
+        self.update_installer = None
         self.timer = QTimer(self)
         self.timer.setInterval(240)
         self.timer.setSingleShot(True)
@@ -242,6 +247,10 @@ class Workbench(QMainWindow):
         self.batch_svg = self._menu_action(files, "导出全部页面为 SVG…", lambda: self._export_all("svg"))
         self.batch_gcode = self._menu_action(files, "导出全部页面为 G-code…", lambda: self._export_all("gcode"))
         self.export_drawing_action = self._menu_action(files, "导出所选图形为 SVG…", self._export_drawing)
+        files.addSeparator()
+        self._menu_action(files, "复制 MCP 连接配置…", self._copy_mcp_config)
+        help_menu = menu.addMenu("帮助(&H)")
+        self.update_action = self._menu_action(help_menu, "检查更新…", self._check_updates)
         central = QWidget()
         central.setObjectName("Root")
         outer = QVBoxLayout(central)
@@ -315,6 +324,35 @@ class Workbench(QMainWindow):
         menu.addAction(action)
         return action
 
+    def _check_updates(self):
+        if any(job is not None for job in (self.hardware_job, self.document_job, self.export_job)):
+            return
+        dialog = UpdateDialog(self)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted and dialog.installer is not None:
+                self.update_installer = dialog.installer
+                self.close()
+        finally:
+            self.update_installer = None
+            dialog.deleteLater()
+
+    def _copy_mcp_config(self):
+        folder = QFileDialog.getExistingDirectory(self, "选择允许 MCP 读写书稿的工作目录")
+        if not folder:
+            return
+        command = Path(sys.executable)
+        args = ["--workspace", str(Path(folder).resolve())]
+        if getattr(sys, "frozen", False):
+            command = command.with_name("TsukiWriter-MCP.exe")
+        else:
+            if command.name.casefold() == "pythonw.exe":
+                command = command.with_name("python.exe")
+            args[:0] = [str(PROJECT_DIR / "packaging" / "mcp_launcher.py")]
+        entry = {"command": str(command), "args": args}
+        config = json.dumps({"mcpServers": {"tsuki-writer": entry}}, ensure_ascii=False, indent=2)
+        QGuiApplication.clipboard().setText(config)
+        self.footer.setText(f"已复制 MCP 连接配置 · 书稿目录 {folder}")
+
     def _document_pane(self):
         self.left, layout = card("文稿")
         self.left.setMinimumWidth(238)
@@ -326,7 +364,7 @@ class Workbench(QMainWindow):
         actions.addWidget(open_file, 1)
         actions.addWidget(reset_text, 1)
         layout.addLayout(actions)
-        self.source_name = ElidedLabel("内置示例 · 可直接编辑", "Hint")
+        self.source_name = ElidedLabel("月书功能导览 · 可直接编辑", "Hint")
         layout.addWidget(self.source_name)
         self.editor = QPlainTextEdit()
         self.editor.setObjectName("DocumentEditor")
@@ -504,7 +542,7 @@ class Workbench(QMainWindow):
         self.naturalness = QSpinBox()
         self.naturalness.setRange(0, 100)
         self.naturalness.setSuffix(" %")
-        self.naturalness.setValue(20)
+        self.naturalness.setValue(0)
         self.naturalness.setToolTip("每个字只施加少量旋转、缩放和位移；同一随机种子可复现。")
         self.seed = QSpinBox()
         self.seed.setRange(0, 999999)
@@ -517,21 +555,25 @@ class Workbench(QMainWindow):
         for reference in self.font_library.entries():
             self.font_preset.addItem(reference.name, reference)
         self._label_font_versions()
-        self.font_preset.setToolTip("选择内置、导入或学习生成的单线字库。")
+        self.font_preset.setToolTip("选择用于排版的笔画字库。")
         self.font_preset.currentIndexChanged.connect(self._schedule)
         font_button = button("管理字库")
         menu = QMenu(font_button)
-        menu.addAction("导入字体集…", self._import_font)
+        menu.addAction("导入成品字库（保留版本）…", self._import_font)
         relink = menu.addAction("重新关联当前字库…", self._relink_font)
-        menu.addAction("学习我的笔迹…", self._learn_font)
         menu.addSeparator()
-        edit_font = menu.addAction("补写或重写采样字…", lambda: self._learn_font(existing=True))
-        preview = menu.addAction("预览当前字库…", self._preview_font)
+        menu.addAction("从参考字文件学习风格…", self._build_from_file)
+        menu.addAction("从手写样字学习风格…", self._learn_font)
+        menu.addAction("从纸面样字学习…", self._learn_paper_font)
+        menu.addSeparator()
+        rebuild = menu.addAction("从当前字库的参考字重新学习风格（v6）", self._rebuild_font)
+        edit_font = menu.addAction("补充训练参考，重新学习…", lambda: self._learn_font(existing=True))
+        preview = menu.addAction("字库预览与文档缺字…", self._preview_font)
         export_font = menu.addAction("导出当前字库…", self._export_font)
 
         def update_font_menu():
             selected = isinstance(self.font_preset.currentData(), FontRef)
-            for action in (relink, edit_font, preview, export_font):
+            for action in (relink, rebuild, edit_font, preview, export_font):
                 action.setEnabled(selected)
 
         menu.aboutToShow.connect(update_font_menu)
@@ -840,11 +882,11 @@ class Workbench(QMainWindow):
         self.footer.setText(f"项目已保存：{destination.name}")
         return True
 
-    def _can_replace(self) -> bool:
+    def _can_replace(self, prompt="替换当前文稿前，要保存修改吗？") -> bool:
         if not self.project_dirty:
             return True
         options = QMessageBox.StandardButton
-        answer = QMessageBox.question(self, "项目尚未保存", "替换当前文稿前，要保存修改吗？",
+        answer = QMessageBox.question(self, "项目尚未保存", prompt,
                                       options.Save | options.Discard | options.Cancel, options.Save)
         return answer == options.Discard or (answer == options.Save and self._save_project())
 
@@ -955,12 +997,11 @@ class Workbench(QMainWindow):
 
     def _label_font_versions(self):
         references = {index: self.font_preset.itemData(index) for index in range(len(FONT_PRESETS), self.font_preset.count())}
-        versions = {}
-        for reference in references.values():
-            versions[reference.name] = versions.get(reference.name, 0) + 1
         for index, reference in references.items():
-            title = f"{reference.name} · {reference.key[:6]}" if versions[reference.name] > 1 else reference.name
+            edition = self.font_editions.get(reference.key)
+            title = " · ".join(filter(None, (reference.name, edition, reference.key[:8])))
             self.font_preset.setItemText(index, title)
+            self.font_preset.setItemData(index, f"{title}\n指纹 {reference.key}", Qt.ItemDataRole.ToolTipRole)
 
     def _select_font(self, selection: FontRef | str):
         if isinstance(selection, FontRef):
@@ -977,13 +1018,37 @@ class Workbench(QMainWindow):
         else:
             self.font_preset.setCurrentIndex(index)
 
-    def _register_font(self, loader):
-        self.document_job = self._submit("font", lambda report: self.font_library.add(loader()))
-        self.footer.setText("正在处理字库…")
+    def _build_from_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择用于学习 v6 风格的参考字文件", "", FONT_FILE_FILTER)
+        if path:
+            self._generate_personal_font(Path(path))
+
+    def _learn_paper_font(self):
+        from .paper_dialog import collect_paper_references
+
+        references = collect_paper_references(self)
+        if references:
+            try:
+                source = make_font("我的纸面笔迹", references,
+                                   notice="纸面照片提取的无序线段，仅用于学习书写风格。")
+            except ValueError as error:
+                QMessageBox.warning(self, "无法读取纸面参考字", str(error))
+                return
+            self._generate_personal_font(source)
+
+    def _generate_personal_font(self, source):
+        def generate(report):
+            original = import_font(source) if isinstance(source, Path) else source
+            font = learn_personal_font(original, progress=report)
+            detail = f"训练参考 {len(font.sample_glyphs)} 字 · 可按需生成"
+            return self.font_library.add(font), font_edition(font), detail
+
+        self.document_job = self._submit("font_compose", generate)
+        self.footer.setText("正在从参考字学习书写风格…")
         self._update_actions()
 
     def _import_font(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "导入字体集", "", FONT_FILE_FILTER)
+        paths, _ = QFileDialog.getOpenFileNames(self, "导入成品字库（保留原版本与指纹）", "", FONT_FILE_FILTER)
         if not paths:
             return
 
@@ -992,7 +1057,8 @@ class Workbench(QMainWindow):
             for filename in paths:
                 path = Path(filename)
                 try:
-                    references.append(self.font_library.add(import_font(path)))
+                    font = import_font(path)
+                    references.append((self.font_library.add(font), font_edition(font)))
                 except (OSError, ValueError) as error:
                     failures.append(f"{path.name}\n{error}")
             return references, failures
@@ -1020,15 +1086,17 @@ class Workbench(QMainWindow):
         self._update_actions()
 
     def _finish_font_import(self, references, failures):
-        distinct = tuple(dict.fromkeys(references))
+        distinct = dict(references)
+        self.font_editions.update((ref.key, edition) for ref, edition in distinct.items())
         if distinct:
             known = {self.font_preset.itemData(index) for index in range(self.font_preset.count())}
             for reference in distinct:
                 if reference not in known:
                     self.font_preset.addItem(reference.name, reference)
             self._label_font_versions()
-            self._select_font(distinct[0])
-            self.footer.setText(f"已导入 {len(distinct)} 套字库，已选中「{distinct[0].name}」。")
+            first = next(iter(distinct))
+            self._select_font(first)
+            self.footer.setText(f"已导入 {len(distinct)} 套成品字库，已选中「{first.name}」 · {distinct[first]}")
         if failures:
             message = f"已导入 {len(distinct)} 套字库，另有 {len(failures)} 个文件无法导入。"
             self.footer.setText(message)
@@ -1045,22 +1113,41 @@ class Workbench(QMainWindow):
                 QMessageBox.warning(self, "无法打开字库", str(error))
         return None
 
-    def _learn_font(self, *, existing=False):
+    def _font_document_text(self):
+        document = self.document or parse_text(self.editor.toPlainText())
+
+        def text_spans(blocks):
+            for block in blocks:
+                if block.table:
+                    for cell in block.table.cells:
+                        yield from text_spans(cell.blocks)
+                else:
+                    yield from (span.text for span in block.spans if not span.formula)
+
+        return "\n".join(text_spans(document.blocks))
+
+    def _learn_font(self, *, existing=False, start_character="", missing_characters=()):
         font = self._chosen_font() if existing else None
-        if existing and (font is None or not font.personal):
-            if font is not None:
-                QMessageBox.information(self, "补写采样字", "请先选择一套通过「学习我的笔迹」生成的个人字库。")
+        if existing and font is None:
             return
-        dialog = HandwritingDialog(self, font)
+        drafts = self.font_library.directory.parent / "handwriting-drafts"
+        dialog = HandwritingDialog(self, font, document_text=self._font_document_text(), drafts_path=drafts,
+                                   start_character=start_character, missing_characters=missing_characters)
         if dialog.exec():
-            font = dialog.font
-            self._register_font(lambda: font)
+            self._generate_personal_font(dialog.reference_font)
+
+    def _rebuild_font(self):
+        font = self._chosen_font()
+        if font is not None:
+            self._generate_personal_font(font)
 
     def _preview_font(self):
         font = self._chosen_font()
         if font is not None:
-            example = " ".join(self.editor.toPlainText().split())[:64]
-            FontPreviewDialog(self, font, example).exec()
+            dialog = FontPreviewDialog(self, font, self._font_document_text())
+            if dialog.exec() and dialog.rewrite_char:
+                missing = dialog.missing_characters if dialog.rewrite_char in dialog.missing_characters else ()
+                self._learn_font(existing=True, start_character=dialog.rewrite_char, missing_characters=missing)
 
     def _export_font(self):
         font = self._chosen_font()
@@ -1112,10 +1199,15 @@ class Workbench(QMainWindow):
         def arrange(report):
             document = source if source is not None else parse_text(text)
             combined = DocumentInput(document.blocks + drawings, document.warnings)
-            font = self.font_library.load(font_reference) if font_reference else None
-            provider = font.layout_glyph if font else lambda char: glyph(char, settings.font_preset)
+            edition = None
+            if font_reference is None:
+                provider = lambda char: glyph(char, settings.font_preset)
+            else:
+                font = self.font_library.load(font_reference)
+                edition = font_edition(font)
+                provider = font.layout_glyph
             result = layout_document(combined, settings, provider)
-            return settings, result, tuple(page_layout_key(page) for page in result.pages)
+            return settings, result, tuple(page_layout_key(page) for page in result.pages), edition
 
         self._submit("layout", arrange)
 
@@ -1146,9 +1238,12 @@ class Workbench(QMainWindow):
             self.document_job = None
             drawing, name = value
             self._append_drawing(drawing, name)
-        elif kind == "font":
+        elif kind == "font_compose":
             self.document_job = None
-            self._select_font(value)
+            reference, edition, detail = value
+            self.font_editions[reference.key] = edition
+            self._select_font(reference)
+            self.footer.setText(f"已生成「{reference.name}」 · {edition} · {detail}")
         elif kind == "font_import":
             self.document_job = None
             self._finish_font_import(*value)
@@ -1167,7 +1262,10 @@ class Workbench(QMainWindow):
             if self.layout_generation != self.generation:
                 self.timer.start()
                 return
-            self.preview_settings, automatic, self.page_keys = value
+            self.preview_settings, automatic, self.page_keys, edition = value
+            if edition and self._font_reference().key not in self.font_editions:
+                self.font_editions[self._font_reference().key] = edition
+                self._label_font_versions()
             self.base_pages = automatic.pages
             self.result = self._arranged_pages(automatic)
             self.preview_dirty = False
@@ -1201,12 +1299,13 @@ class Workbench(QMainWindow):
             self._show_page()
             self.geometry_note.setText("排版失败")
             self.footer.setText(detail)
-        elif kind in {"import", "svg", "molecule", "font", "font_import", "font_relink"}:
+            self.footer.setToolTip(detail)
+        elif kind in {"import", "svg", "molecule", "font_compose", "font_import", "font_relink"}:
             self.document_job = None
             if kind == "import":
                 self.source_name.setText("导入失败")
             self.footer.setText(detail)
-            title = {"molecule": "化学结构未导入", "font": "字体集未保存", "font_relink": "字库未关联"}.get(kind, "导入失败")
+            title = {"molecule": "化学结构未导入", "font_compose": "手写字库未生成", "font_relink": "字库未关联"}.get(kind, "导入失败")
             QMessageBox.warning(self, title, detail)
         elif kind == "export":
             self.export_job = None
@@ -1359,6 +1458,7 @@ class Workbench(QMainWindow):
 
     def _update_actions(self):
         busy = self.hardware_job is not None or self.document_job is not None
+        self.update_action.setEnabled(not busy and self.export_job is None)
         count = len(self.result.pages) if self.result else 0
         ready = bool(count and self._page().strokes and not self.preview_dirty)
         edit_scope = self._layout_edit_scope()
@@ -1687,6 +1787,10 @@ class Workbench(QMainWindow):
 
     @Slot(int, int, int)
     def _progress(self, number, accepted, total):
+        task = self.tasks.get(number)
+        if number == self.document_job and task is not None and task.kind == "font_compose":
+            self.footer.setText(f"正在生成字库 · {accepted:,} / {total:,}")
+            return
         if number != self.hardware_job or not total or self.cancel is None:
             return
         self.progress.setValue(round(100 * accepted / total))
@@ -1729,6 +1833,21 @@ class Workbench(QMainWindow):
             self._update_actions()
 
     def closeEvent(self, event):
+        if self.update_installer is not None:
+            if any(job is not None for job in (self.hardware_job, self.document_job, self.export_job)):
+                event.ignore()
+                return
+            if not self._can_replace("退出月书并安装更新前，要保存项目修改吗？"):
+                event.ignore()
+                return
+            try:
+                self.update_installer.launch()
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "无法启动安装程序", str(error))
+                event.ignore()
+                return
+            super().closeEvent(event)
+            return
         if self.hardware_job is not None or self.document_job is not None:
             if self.cancel:
                 self._stop()

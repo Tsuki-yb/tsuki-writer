@@ -662,6 +662,8 @@ def _glyph_shape(char: str, size: float, glyph_provider: GlyphProvider, warnings
     strokes = letter.strokes if isinstance(letter, FontGlyph) else letter
     if not strokes or not any(strokes):
         warnings.append(f"Missing glyph for {char!r} (U+{ord(char):04X}).")
+        if isinstance(letter, FontGlyph):
+            return VectorShape(letter.advance_em * size, size, ())
         strokes = _PLACEHOLDER
     left, top, right, bottom = _bounds(strokes)
     width = max(right, letter.advance_em) if isinstance(letter, FontGlyph) else (1 if _wide(char) else right)

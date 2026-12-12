@@ -20,11 +20,10 @@ from wordplotter import __version__
 
 APP = "TsukiWriter"
 RELEASE = f"{APP}-{__version__}"
-EXAMPLES = ("示例.md", "矢量测试图.svg", "左页_表格与矢量图.paperplot")
 SOURCE_DIRS = ("docs", "examples", "packaging", "tests", "tools", "wordplotter")
 SOURCE_FILES = (
     ".gitignore", ".github/workflows/release-windows.yml", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "requirements.txt",
-    "requirements-dev.txt", "requirements-win-build.txt", "启动月书.cmd", "启动纸迹.cmd",
+    "requirements-dev.txt", "requirements-win-build.txt", "requirements-mcp.txt", "启动月书.cmd", "启动纸迹.cmd",
 )
 
 
@@ -53,22 +52,9 @@ def freeze(work: Path) -> Path:
     icon = work / "tw.ico"
     make_icon(icon)
     command = [
-        sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--noconfirm", "--noupx",
-        "--name", APP, "--distpath", str(work / "app"), "--workpath", str(work / "pyinstaller"),
-        "--specpath", str(work), "--paths", str(ROOT), "--icon", str(icon),
-        "--hidden-import", "PySide6.QtSvg", "--collect-binaries", "rdkit",
-        "--additional-hooks-dir", str(ROOT / "packaging" / "hooks"),
+        sys.executable, "-m", "PyInstaller", "--noconfirm", "--distpath", str(work / "app"),
+        "--workpath", str(work / "pyinstaller"), str(ROOT / "packaging/tsuki_writer.spec"),
     ]
-    for module in ("PyQt5", "PyQt6", "PySide2", "PySide6.QtNetwork", "IPython", "matplotlib",
-                   "pandas", "scipy", "pytest", "tkinter"):
-        command.extend(("--exclude-module", module))
-    assets = ["wordplotter/assets", "wordplotter/data", "wordplotter/workbench.qss"]
-    assets.extend(f"examples/{name}" for name in EXAMPLES)
-    for path in assets:
-        source = ROOT / path
-        destination = path if source.is_dir() else Path(path).parent.as_posix()
-        command.extend(("--add-data", f"{source}:{destination}"))
-    command.append(str(ROOT / "packaging" / "launcher.py"))
     subprocess.run(command, cwd=ROOT, check=True)
     app_dir = work / "app" / APP
     # Qt's software OpenGL fallback is unused by the raster Qt Widgets preview.
@@ -81,7 +67,7 @@ def archive_source(output: Path) -> Path:
     for directory in SOURCE_DIRS:
         for path in (ROOT / directory).rglob("*"):
             relative = path.relative_to(ROOT)
-            if path.is_file() and path.suffix.lower() not in {".pyc", ".pyo", ".gfont", ".psf", ".twfont"} and all(
+            if path.is_file() and path.suffix.lower() not in {".pyc", ".pyo", ".gfont", ".psf", ".twfont", ".twdraft"} and all(
                 part != "__pycache__" and not part.startswith(".") for part in relative.parts
             ):
                 files.append(path)
@@ -105,14 +91,18 @@ def copy_notices(app_dir: Path) -> None:
         license_file = rdkit.locate_file(entry)
         if license_file.is_file():
             shutil.copy2(license_file, notices / entry.replace("/", "-"))
-    for package in ("PyInstaller", "altgraph", "PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6",
-                    "python-docx", "lxml", "typing_extensions", "rdkit", "numpy", "pillow"):
+    locked = (ROOT / "requirements-win-build.txt").read_text(encoding="utf-8").splitlines()
+    packages = {line.split("==", 1)[0] for line in locked if "==" in line}
+    # Capture optional dependencies that PyInstaller found in this build environment.
+    packages.update((ROOT / "build/windows/bundled-packages.txt").read_text(encoding="utf-8").splitlines())
+    for package in sorted(packages):
         dist = metadata.distribution(package)
         for entry in dist.files or ():
-            if ".dist-info" in entry.parts[0] and any(
-                part.lower().startswith(("licen", "copying", "notice", "authors")) for part in entry.parts[1:]
-            ):
-                target = notices.joinpath(package, *entry.parts[1:])
+            if (entry.parts and ".." not in entry.parts and "__pycache__" not in entry.parts and
+                    not entry.is_absolute() and entry.suffix not in {".py", ".pyc", ".pyd"} and
+                    (entry.name.lower().startswith(("licen", "copying", "notice", "authors")) or
+                     "licenses" in entry.parts)):
+                target = notices.joinpath(package, *entry.parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(dist.locate_file(entry), target)
 

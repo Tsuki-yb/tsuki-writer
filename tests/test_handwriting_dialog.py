@@ -2,11 +2,12 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QInputDevice, QPointingDevice, QTabletEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
 from wordplotter.font import glyph
 from wordplotter.font_dialog import FontPreviewDialog, HandwritingDialog
-from wordplotter.stroke_fonts import GLYPH_SAMPLES, MIN_SAMPLES, make_font
+from wordplotter.model import FontGlyph
+from wordplotter.stroke_fonts import GLYPH_SAMPLES, MIN_SAMPLES, learn_personal_font, make_font
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def test_navigation_keeps_current_sample_and_can_replace_an_existing_one(show_di
     start = dialog.char
     center = dialog.canvas._frame().center().toPoint()
     QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=center)
-    assert dialog.progress.value() == 1
+    assert "已采样 1 个字" in dialog.status.text() and dialog.generate.isEnabled()
     assert dialog.sampled.count() == 0
 
     seek.setText("两个")
@@ -59,7 +60,7 @@ def test_navigation_keeps_current_sample_and_can_replace_an_existing_one(show_di
     dialog.restore.click()
     assert dialog.canvas.strokes == [list(stroke) for stroke in original]
     QTest.keyClick(dialog.canvas, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-    assert not dialog.canvas.strokes and dialog.progress.value() == 2
+    assert not dialog.canvas.strokes and "已采样 2 个字" in dialog.status.text()
     QTest.mousePress(dialog.canvas, Qt.MouseButton.LeftButton, pos=center)
     QTest.mouseRelease(dialog.canvas, Qt.MouseButton.LeftButton, pos=center + QPoint(35, 25))
 
@@ -70,7 +71,7 @@ def test_navigation_keeps_current_sample_and_can_replace_an_existing_one(show_di
     assert dialog.char == GLYPH_SAMPLES[1]
     assert dialog.samples[start] != original and len(dialog.samples[start][0]) == 2
     QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=center)
-    assert dialog.progress.value() == MIN_SAMPLES
+    assert f"已采样 {MIN_SAMPLES} 个字" in dialog.status.text()
     assert dialog.generate.isEnabled()
     QTest.keyClick(dialog.canvas, Qt.Key.Key_Return)
     dialog.name.setFocus()
@@ -179,3 +180,39 @@ def test_preview_shows_selected_source_and_retains_all_cells_on_resize(show_dial
     assert not dialog.selection.isVisible()
     imported = show_dialog(FontPreviewDialog(None, make_font("导入字体", {"日": glyph("日")}), "日"))
     assert "导入字形" in imported.selection.text()
+
+
+def test_v6_preview_resolves_written_and_unwritten_outside_saved_previews(show_dialog, monkeypatch):
+    reference = (((.16, .24), (.72, .48)),)
+    missing = "\U0010fffd"
+    font = learn_personal_font(make_font("预览", {"木": reference, missing: reference}), characters="日")
+    layout_calls = []
+    layout_glyph = type(font).layout_glyph
+
+    def record_layout(font, char):
+        layout_calls.append(char)
+        return layout_glyph(font, char)
+
+    monkeypatch.setattr(type(font), "layout_glyph", record_layout)
+    dialog = show_dialog(FontPreviewDialog(None, font, "木林 " + missing))
+    assert set(layout_calls) == {"木", "林"}
+    assert set(font.glyphs) == {"日"}
+    assert "风格模型 v6" in dialog.windowTitle() and font.ref.key[:8] in dialog.windowTitle()
+    assert "2 / 3" in dialog.coverage.text() and "模型生成 2" in dialog.summary.text()
+    assert dialog.missing_characters == (missing,) and not dialog.rewrite_missing.isEnabled()
+    for i, (char, origin) in enumerate(zip("木林 " + missing, ("styled", "styled", "space", "missing"))):
+        item = dialog.preview.item(i)
+        dialog.preview.setCurrentRow(i)
+        expected = layout_glyph(font, char) if origin == "styled" else font.resolve(char)[0]
+        assert item.data(Qt.ItemDataRole.UserRole) == (expected.strokes if isinstance(expected, FontGlyph) else expected,
+                                                      origin)
+        assert font.resolve(char)[1] == origin
+        if origin == "styled":
+            assert item.data(Qt.ItemDataRole.UserRole)[0] != font.resolve(char)[0]
+            assert font.resolve(char)[0] != reference
+            assert ("已写训练参考" if i == 0 else "未写训练参考") in dialog.selection.text()
+    for title, trained in (("查看已写字的模型预览", True), ("查看未写字的模型预览", False)):
+        next(button for button in dialog.findChildren(QPushButton) if button.text() == title).click()
+        assert dialog.preview.count()
+        for char in dialog.text.text():
+            assert (char in font.sample_glyphs) == trained and font.resolve(char)[1] == "styled"

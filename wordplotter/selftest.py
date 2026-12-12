@@ -17,7 +17,9 @@ from .font import glyph
 from .layout import LayoutSettings, layout_document, read_document
 from .molecule import molecule_shape
 from .project import export_pages, load_project
-from .stroke_fonts import FontLibrary, import_font, make_font, save_font
+from .paper_dialog import PaperSampleDialog
+from .paper_samples import sheet_svg
+from .stroke_fonts import FontLibrary, import_font, learn_personal_font, make_font, save_font
 from .svg_import import import_svg
 
 
@@ -35,8 +37,9 @@ def run(report: Path) -> int:
         QTimer.singleShot(10_000, loop.quit)
         loop.exec()
         poll.stop()
-        if not window.result or not window.result.pages or not window.result.pages[0].strokes:
-            raise RuntimeError("The startup example did not render")
+        if (not window.result or len(window.result.pages) != 1 or not window.result.pages[0].strokes
+                or window.result.warnings or "作者 Tsuki" not in window.editor.toPlainText().splitlines()):
+            raise RuntimeError("The startup feature guide must render with its byline on one page")
         if window.brand_icon.pixmap(32, 32).isNull() or QPixmap(str(ASSETS / "moon-paper.webp")).isNull():
             raise RuntimeError("The SVG icon or WebP artwork could not be decoded")
         if os.name == "nt":
@@ -46,6 +49,12 @@ def run(report: Path) -> int:
                 raise RuntimeError(f"The Windows Qt platform plugin could not load: {windows.errorString()}")
         if not glyph("月") or not glyph("書"):
             raise RuntimeError("The bundled Chinese stroke data is missing")
+        if (PROJECT_DIR / "examples" / "纸面采样-P1.svg").read_text(encoding="utf-8") != sheet_svg():
+            raise RuntimeError("The printable paper form and the input layout differ")
+        paper = PaperSampleDialog(window)
+        if paper.confirm.isEnabled():
+            raise RuntimeError("The paper importer accepted an empty reference sheet")
+        paper.close()
 
         sample = load_project(PROJECT_DIR / "examples" / "左页_表格与矢量图.paperplot")
         if not sample.document or not sample.document.blocks:
@@ -58,12 +67,17 @@ def run(report: Path) -> int:
             root = Path(temporary)
             samples = {char: tuple(tuple((.10 + .68 * x, .10 + .75 * y) for x, y in stroke)
                                    for stroke in glyph(char)) for char in "日月木"}
-            personal = make_font("测试笔迹", samples, personal=True)
+            samples["日"] = (((.18, .22), (.72, .21), (.74, .75), (.19, .75),
+                              (.18, .22), (.19, .46), (.71, .46)),)
+            personal = learn_personal_font(make_font("测试笔迹", samples, personal=True), characters="国明林")
             font_path = root / "personal.twfont"
             save_font(font_path, personal)
             library = FontLibrary(root / "fonts")
             restored = library.load(library.add(import_font(font_path)))
-            if restored.ref != personal.ref or restored.style_revision != 2 or restored.resolve("国")[1] != "learned":
+            if (restored.ref != personal.ref or restored.style_revision != 6
+                    or restored.sample_glyphs != personal.sample_glyphs
+                    or any(restored.resolve(c)[1] != "styled" for c in "日明湖")
+                    or restored.strokes("日") == restored.sample_glyphs["日"]):
                 raise RuntimeError("The portable personal stroke font did not round-trip")
             medians = root / "graphics.jsonl"
             medians.write_text(json.dumps({"character": "中", "medians": [[[512, 800], [512, 80]]]}) + "\n",
@@ -72,12 +86,12 @@ def run(report: Path) -> int:
                 raise RuntimeError("The median stroke font could not be imported")
             path = root / "试写.docx"
             docx = Document()
-            docx.add_heading("月书测试", level=1)
-            docx.add_paragraph("正文换行与化学结构。" * 6)
+            docx.add_heading("日月", level=1)
+            docx.add_paragraph("林明木" * 12)
             docx.add_paragraph("{{chem:CC(=O)O|28}}")
             table = docx.add_table(rows=2, cols=2)
-            table.cell(0, 0).text = "表格"
-            table.cell(1, 1).text = "乙酸"
+            table.cell(0, 0).text = "林"
+            table.cell(1, 1).text = "木"
             docx.save(path)
             document = read_document(path)
             layout = layout_document(document, LayoutSettings(), restored.layout_glyph)

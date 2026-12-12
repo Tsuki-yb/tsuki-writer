@@ -32,7 +32,7 @@ _TREATMENTS = {
     "relaxed": (1.22, 0.0),
     "slanted": (1.0, 0.24),
 }
-_LATIN_ALIASES = {"！": "!", "？": "?", "［": "[", "］": "]", "＋": "+", "＝": "=", "％": "%"}
+_LATIN_ALIASES = {"！": "!", "？": "?", "［": "[", "］": "]", "＋": "+", "＝": "=", "％": "%", "∶": ":"}
 
 
 _PUNCTUATION: dict[str, Strokes] = {
@@ -53,6 +53,11 @@ _PUNCTUATION: dict[str, Strokes] = {
     "’": (((.68, .13), (.74, .20), (.64, .33)),),
     "—": (((.06, .51), (.94, .51)),),
     "…": (((.19, .50), (.22, .51)), ((.48, .50), (.51, .51)), ((.77, .50), (.80, .51))),
+    "～": (((.07, .53), (.18, .44), (.28, .41), (.39, .44), (.60, .54), (.72, .57), (.82, .54), (.92, .46)),),
+    "℃": (((.26, .18), (.24, .12), (.18, .10), (.12, .12), (.10, .18), (.12, .24), (.18, .26),
+           (.24, .24), (.26, .18)),
+          ((.88, .28), (.80, .20), (.68, .17), (.54, .19), (.43, .29), (.37, .45), (.37, .62),
+           (.42, .76), (.54, .84), (.69, .86), (.82, .81), (.88, .73))),
 }
 
 
@@ -120,10 +125,10 @@ _GFONT_SIZE_LIMIT = 16 * 1024 * 1024
 
 
 def load_gfont(path: str | Path) -> dict[str, Strokes]:
-    """Load an authorized local plain v3 .gfont as a mapping of characters to strokes.
+    """Load the stroke archive from a local v3 or v5 .gfont.
 
-    The design reference sets the nominal em, with raw x=0 at the horizontal
-    center and raw y=0 at the bottom. Larger ink bounds are fitted for the whole font.
+    V3 uses its recorded design reference. V5 estimates a common character
+    cell from the recorded ink. Both formats store coordinates with y down.
     Missing characters can be resolved with glyph(). Malformed or unsupported
     files raise ValueError, and file I/O errors propagate.
     """
@@ -132,16 +137,30 @@ def load_gfont(path: str | Path) -> dict[str, Strokes]:
         if size > _GFONT_SIZE_LIMIT:
             raise ValueError("The .gfont file exceeds the size limit.")
         source.seek(0)
-        if source.read(len(_GFONT_HEADER)) != _GFONT_HEADER:
-            raise ValueError("Expected a plain v3 .gfont header.")
+        version = int.from_bytes(source.read(4), "big")
         try:
-            reference, glyph_count = _read_gfont_metadata(source)
+            if version == 5:
+                metadata_size, = unpack(">I", source.read(4))
+                if metadata_size > size - 12:
+                    raise ValueError("Invalid v5 .gfont metadata length.")
+                source.seek(metadata_size, 1)
+                previews, = unpack(">I", source.read(4))
+                reference, glyph_count = None, None
+            elif version == 3 and source.read(len(_GFONT_HEADER) - 4) == _GFONT_HEADER[4:]:
+                reference, glyph_count, previews = _read_gfont_metadata(source)
+            else:
+                raise ValueError("Expected a plain v3 .gfont header or a v5 .gfont header.")
+            if previews > 65_535:
+                raise ValueError("Invalid .gfont preview count.")
+            _skip_gfont_previews(source, previews)
             offset = source.tell()
             if source.read(4) != b"PK\x03\x04":
                 raise ValueError("Missing .gfont glyph archive.")
             with ZipFile(source) as archive:
                 entries = archive.infolist()
-                if (len(entries) != glyph_count or min(entry.header_offset for entry in entries) != offset
+                if (not 1 <= len(entries) <= 65_536 or previews > len(entries)
+                        or (glyph_count is not None and len(entries) != glyph_count)
+                        or min(entry.header_offset for entry in entries) != offset
                         or sum(entry.file_size for entry in entries) > _GFONT_SIZE_LIMIT):
                     raise ValueError("Invalid .gfont glyph archive size or entry count.")
                 glyphs = {}
@@ -151,13 +170,18 @@ def load_gfont(path: str | Path) -> dict[str, Strokes]:
                             or entry.file_size > 10 + 32_767 * 9):
                         raise ValueError("Unsupported .gfont glyph archive entry.")
                     with archive.open(entry) as record:
-                        char, strokes = _gfont_strokes(entry.filename, record.read(entry.file_size + 1))
+                        char, strokes = _gfont_strokes(entry.filename, record.read(entry.file_size + 1), version)
                     if char in glyphs:
                         raise ValueError(f"Duplicate .gfont glyph for {char!r}.")
                     glyphs[char] = strokes
         except (BadZipFile, StructError, ZlibError, EOFError, NotImplementedError) as error:
-            raise ValueError("Malformed plain v3 .gfont.") from error
+            label = "plain v3" if version == 3 else "v5"
+            raise ValueError(f"Malformed {label} .gfont.") from error
 
+    if reference is None:
+        # Some v5 files contain isolated UTF-16 surrogate entries. They cannot
+        # identify Unicode characters without their matching half.
+        return _fit_v5_glyphs({c: ink for c, ink in glyphs.items() if not 0xD800 <= ord(c) <= 0xDFFF})
     left, top, right, bottom = -reference / 2, -reference, reference / 2, 0
     for strokes in glyphs.values():
         for stroke in strokes:
@@ -170,7 +194,7 @@ def load_gfont(path: str | Path) -> dict[str, Strokes]:
     return glyphs
 
 
-def _read_gfont_metadata(source: BinaryIO) -> tuple[int, int]:
+def _read_gfont_metadata(source: BinaryIO) -> tuple[int, int, int]:
     strings, = unpack(">I", source.read(4))
     if strings != 4:
         raise ValueError("Invalid .gfont metadata count.")
@@ -180,6 +204,10 @@ def _read_gfont_metadata(source: BinaryIO) -> tuple[int, int]:
     reference, reserved, glyphs, tail, previews = unpack(">4HI", source.read(12))
     if not reference or not glyphs or reserved or tail or previews > glyphs:
         raise ValueError("Invalid .gfont design reference or record count.")
+    return reference, glyphs, previews
+
+
+def _skip_gfont_previews(source: BinaryIO, previews: int) -> None:
     for _ in range(previews):
         _, coordinates = unpack(">HI", source.read(6))
         if coordinates > 65_534 or coordinates % 2:
@@ -189,15 +217,14 @@ def _read_gfont_metadata(source: BinaryIO) -> tuple[int, int]:
         if points * 2 != coordinates:
             raise ValueError("Invalid .gfont preview point count.")
         source.seek(points, 1)
-    return reference, glyphs
 
 
-def _gfont_strokes(name: str, record: bytes) -> tuple[str, Strokes]:
+def _gfont_strokes(name: str, record: bytes, version: int) -> tuple[str, Strokes]:
     codepoint, reserved, coordinates = unpack_from(">3H", record)
     flags_offset = 10 + coordinates * 4
     points, = unpack_from(">I", record, flags_offset - 4)
     flags = record[flags_offset:]
-    if (name != str(codepoint) or 0xD800 <= codepoint <= 0xDFFF or reserved
+    if (name != str(codepoint) or (version == 3 and 0xD800 <= codepoint <= 0xDFFF) or reserved
             or points * 2 != coordinates or len(flags) != points or (flags and flags[0] != 0)):
         raise ValueError(f"Invalid .gfont glyph record for code point {codepoint}.")
 
@@ -209,6 +236,35 @@ def _gfont_strokes(name: str, record: bytes) -> tuple[str, Strokes]:
         if flag == 0:
             strokes.append([])
         strokes[-1].append((x, y))
-    if any(len(stroke) < 2 for stroke in strokes):
+    if version == 3 and any(len(stroke) < 2 for stroke in strokes):
         raise ValueError(f"Incomplete .gfont stroke for code point {codepoint}.")
     return chr(codepoint), tuple(tuple(stroke) for stroke in strokes)
+
+
+def _fit_v5_glyphs(glyphs: dict[str, Strokes]) -> dict[str, Strokes]:
+    """Estimate a shared em from ink because the v5 header has no plaintext em."""
+    bounds = {}
+    for char, strokes in glyphs.items():
+        if strokes:
+            xs, ys = zip(*(p for stroke in strokes for p in stroke))
+            bounds[char] = (min(xs), min(ys), max(xs), max(ys))
+    if not bounds:
+        return glyphs
+    han = [box for c, box in bounds.items() if 0x4E00 <= ord(c) <= 0x9FFF]
+    sample = han if len(han) >= 30 else list(bounds.values())
+    # A stray stroke far outside the usual character cell should affect only
+    # its own character. Symbols still share the baseline and scale of the Han.
+    edges = [sorted(edge) for edge in zip(*sample)]
+    trim = len(sample) // 50
+    upper = len(sample) - 1 - trim
+    left, top, right, bottom = edges[0][trim], edges[1][trim], edges[2][upper], edges[3][upper]
+    em = max(right - left, bottom - top) / .92 or 1.
+    origin_x, origin_y = (left + right - em) / 2, (top + bottom - em) / 2
+    for char, (left, top, right, bottom) in bounds.items():
+        scale = max(em, right - left, bottom - top)
+        x0 = max(right - scale, min(origin_x, left))
+        y0 = max(bottom - scale, min(origin_y, top))
+        glyphs[char] = tuple(tuple((min(1., max(0., (x - x0) / scale)),
+                                    min(1., max(0., (y - y0) / scale))) for x, y in stroke)
+                             for stroke in glyphs[char])
+    return glyphs

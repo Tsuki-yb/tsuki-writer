@@ -6,7 +6,11 @@
 
 `wordplotter/data/hanzi.json.gz` 从 [Hanzi Writer Data 2.0.1](https://github.com/chanind/hanzi-writer-data) 提取单线中轴数据。上游为 [Make Me a Hanzi](https://github.com/skishore/makemeahanzi) 和 Arphic 字体，适用 [Arphic Public License](wordplotter/data/ARPHICPL.TXT)。安装包随附原始许可文本。
 
+`wordplotter/data/hanzi_components/` 包含派生自 Make Me a Hanzi 字典的部件笔画索引和汉字结构表。该数据按 LGPL-3.0-or-later 提供，可独立替换。项目附上游版本、生成脚本、许可证和 Unicode 声明。 [部件数据来源](wordplotter/data/hanzi_components/SOURCES.md)
+
 ## Windows 安装版
+
+月书的 MCP 服务使用 Model Context Protocol 的官方 Python SDK，随安装包附 SDK 及运行依赖的许可文件。 [MCP Python SDK 与许可](https://github.com/modelcontextprotocol/python-sdk)
 
 该安装版使用 Qt 6.11.2、PySide6 6.11.2 与 Shiboken 6.11.2。相关动态库按 GNU LGPL v3 提供。`licenses/` 内含 GNU LGPL v3 与 GNU GPL v3 文本。兼容的修改版 DLL 和插件可在安装目录的 `_internal/PySide6/` 与 `_internal/shiboken6/` 中试用，相关许可允许为调试这些修改而对组合软件进行逆向工程。替换前请退出月书并保存库文件备份。
 

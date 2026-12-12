@@ -12,6 +12,7 @@ dist/
 *.gfont
 *.psf
 *.twfont
+*.twdraft
 *.log
 *.tmp
 .env

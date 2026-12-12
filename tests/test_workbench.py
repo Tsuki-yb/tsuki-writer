@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from unittest import TestCase
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
@@ -9,15 +10,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTabWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton, QTabWidget
 
 from wordplotter.app import Workbench, device_error_text
 from wordplotter.font import glyph
+from wordplotter.font_dialog import FontPreviewDialog, HandwritingDialog
 from wordplotter.grbl import ControllerStatus, GrblCancelled, GrblConfig, build_gcode
-from wordplotter.layout import LayoutSettings, layout_document, parse_text
+from wordplotter.layout import Block, DocumentInput, LayoutSettings, Span, TableCell, WordTable, layout_document, parse_text
 from wordplotter.model import VectorShape
 from wordplotter.molecule import molecule_shape
 from wordplotter.project import ProjectState
+from wordplotter.stroke_fonts import import_font, learn_personal_font, make_font
 from wordplotter.svg_import import import_svg
 from wordplotter.vectors import shape_paths
 from wordplotter.widgets import export_svg
@@ -32,10 +35,12 @@ class WorkbenchTests(TestCase):
             QTest.qWait(20)
 
     def wait_for(self, condition):
-        for _ in range(200):
+        deadline = monotonic() + 15
+        while monotonic() < deadline:
             if condition():
                 return
-            QTest.qWait(10)
+            QApplication.processEvents()
+            sleep(.01)
         self.fail("The workbench did not reach the expected state")
 
     def test_right_bottom_start_does_not_rotate_upright_preview_or_plot(self):
@@ -316,6 +321,169 @@ class WorkbenchTests(TestCase):
                 self.assertNotEqual(standard, compact)
                 self.assertEqual(window._current_project().settings.font_preset, "compact")
                 stream.assert_not_called()
+            finally:
+                window._mark_saved()
+                window.close()
+                application.processEvents()
+
+    def test_personal_font_worker_uses_new_library_and_document_sampling_text(self):
+        application = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as temporary, patch("wordplotter.app.list_ports", return_value=[]), \
+                patch("wordplotter.app.stream_page") as stream:
+            window = Workbench(fonts_path=Path(temporary) / "fonts")
+            try:
+                table = WordTable((1,), 1, (TableCell(0, 0, 1, 1, (Block((Span("表格采样"),)),)),))
+                window.document = DocumentInput((
+                    Block((Span("文稿正文"), Span(r"\frac{x}{y}", formula=True))),
+                    Block(table=table),
+                    Block(drawing=VectorShape(2, 2, (((0, 0), (2, 2)),))),
+                ))
+                self.assertEqual(window._font_document_text(), "文稿正文\n表格采样")
+
+                samples = make_font("测试字库", {char: glyph(char) for char in "日月木"}, personal=True)
+                with patch("wordplotter.app.learn_personal_font", wraps=learn_personal_font) as learn:
+                    window._generate_personal_font(samples)
+                    self.wait_for(lambda: window.document_job is None)
+                    learn.assert_called_once()
+                ref = window.font_preset.currentData()
+                font = window.font_library.load(ref)
+                self.assertEqual(font.style_revision, 6)
+                self.assertEqual(font.sample_glyphs, samples.sample_glyphs)
+                self.assertEqual(font.resolve("明")[1], "styled")
+                self.assertEqual(font.resolve("日")[1], "styled")
+                self.assertNotIn("明", font.glyphs)
+                self.assertFalse(font.donor_chars)
+                stream.assert_not_called()
+            finally:
+                window._mark_saved()
+                window.close()
+                application.processEvents()
+
+    def test_menu_builds_from_single_imported_original_and_fills_document_tail(self):
+        application = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as temporary, patch("wordplotter.app.list_ports", return_value=[]):
+            directory = Path(temporary)
+            source = directory / "mine.psf"
+            source.write_text("#psf 1\nname 实测\nsize 100\nglyph 0x0041 adv=70\nm 5 -4\nl 26 -87\n", encoding="utf-8")
+            imported = import_font(source)
+            window = Workbench(fonts_path=directory / "library")
+            menu = next(btn.menu() for btn in window.findChildren(QPushButton) if btn.text() == "管理字库")
+            actions = {action.text(): action for action in menu.actions()}
+            text = "A" * 70 + "木\U0010fffd"
+            window.editor.setPlainText(text)
+
+            def preview(dialog):
+                self.assertEqual(dialog.missing_characters, ("\U0010fffd",))
+                self.assertEqual(dialog.preview.count(), 64)
+                self.assertFalse(dialog.rewrite_missing.isEnabled())
+                dialog.text.setText("木")
+                self.assertIn("未写训练参考", dialog.selection.text())
+                dialog.rewrite.click()
+                return dialog.result()
+
+            def capture(dialog):
+                self.assertEqual(dialog.char, "木")
+                self.assertEqual(dialog.target_mode.currentData(), "practice")
+                self.assertEqual(dialog.samples, imported.glyphs)
+                dialog.canvas.set_strokes((((.1, .1), (.8, .8)),))
+                dialog.generate.click()
+                return dialog.result()
+
+            try:
+                with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(source)], "")):
+                    actions["导入成品字库（保留版本）…"].trigger()
+                    self.wait_for(lambda: window.document_job is None)
+                self.assertEqual(window._font_reference(), imported.ref)
+                with patch("wordplotter.app.learn_personal_font", wraps=learn_personal_font) as learn:
+                    menu.aboutToShow.emit()
+                    actions["从当前字库的参考字重新学习风格（v6）"].trigger()
+                    self.wait_for(lambda: window.document_job is None)
+                    generated = window._font_reference()
+                    built = window.font_library.load(generated)
+                    self.assertEqual(built.style_revision, 6)
+                    self.assertEqual(built.sample_glyphs, imported.glyphs)
+                    self.assertFalse(built.advances)
+                    self.assertEqual(built.resolve("A")[1], "styled")
+                    self.assertNotEqual(built.resolve("A")[0], imported.glyphs["A"])
+                    self.assertEqual(built.resolve("木")[1], "styled")
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                        actions["从参考字文件学习风格…"].trigger()
+                        self.wait_for(lambda: window.document_job is None)
+                    self.assertEqual(window._font_reference(), generated)
+                    self.settle(window)
+                    self.assertTrue(any("U+10FFFD" in note for note in window.result.warnings))
+                    self.assertEqual(window.result.pages, layout_document(parse_text(text), window._layout_settings(),
+                                                                         built.layout_glyph).pages)
+                    with patch.object(FontPreviewDialog, "exec", preview), patch.object(HandwritingDialog, "exec", capture):
+                        actions["字库预览与文档缺字…"].trigger()
+                        self.wait_for(lambda: window.document_job is None)
+                    self.assertEqual(learn.call_count, 3)
+                self.settle(window)
+                filled = window.font_library.load(window._font_reference())
+                self.assertEqual(filled.resolve("木")[1], "styled")
+                self.assertNotEqual(filled.resolve("木")[0], filled.sample_glyphs["木"])
+                self.assertEqual(filled.resolve("\U0010fffd"), (None, "missing"))
+                self.assertEqual(window.result.pages, layout_document(parse_text(text), window._layout_settings(),
+                                                                     filled.layout_glyph).pages)
+                self.assertEqual(window.font_library.load(imported.ref).glyphs, imported.glyphs)
+                self.assertEqual(window.font_library.load(generated).sample_glyphs, imported.glyphs)
+            finally:
+                window.pool.waitForDone(5000)
+                application.processEvents()
+                window._mark_saved()
+                window.close()
+                application.processEvents()
+
+    def test_paper_menu_trains_only_confirmed_references(self):
+        application = QApplication.instance() or QApplication([])
+        paths = {"木": (((.24, .76), (.28, .16)), ((.61, .3), (.15, .41)))}
+        with TemporaryDirectory() as temporary, patch("wordplotter.app.list_ports", return_value=[]):
+            window = Workbench(fonts_path=Path(temporary) / "fonts")
+            menu = next(b.menu() for b in window.findChildren(QPushButton) if b.text() == "管理字库")
+            action = next(a for a in menu.actions() if a.text() == "从纸面样字学习…")
+            try:
+                with patch("wordplotter.paper_dialog.collect_paper_references", side_effect=[{}, paths]), \
+                        patch("wordplotter.app.learn_personal_font", wraps=learn_personal_font) as learn:
+                    action.trigger()
+                    learn.assert_not_called()
+                    self.assertFalse(window.font_library.entries())
+                    action.trigger()
+                    self.wait_for(lambda: window.document_job is None)
+                    learn.assert_called_once()
+                font = window.font_library.load(window._font_reference())
+                self.assertEqual(font.sample_glyphs, paths)
+                self.assertIn("无序线段", font.notice)
+                self.assertEqual(font.style_revision, 6)
+                for char in "木林":
+                    ink, origin = font.resolve(char)
+                    self.assertEqual(origin, "styled")
+                    self.assertTrue(ink)
+                    self.assertNotEqual(ink, paths["木"])
+                self.assertEqual(window.font_library.entries(), (font.ref,))
+            finally:
+                window.pool.waitForDone(5000)
+                application.processEvents()
+                window._mark_saved()
+                window.close()
+
+    def test_missing_project_font_keeps_reference_even_with_same_name_available(self):
+        application = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as temporary, patch("wordplotter.app.list_ports", return_value=[]):
+            window = Workbench(fonts_path=Path(temporary) / "fonts")
+            try:
+                samples = {"日": glyph("日")}
+                available = window.font_library.add(make_font("笔记", samples))
+                window._select_font(available)
+                self.settle(window)
+                missing = make_font("笔记", samples, personal=True, style_revision=5, original_chars="日").ref
+                project = ProjectState("日", None, (), (), LayoutSettings(font_preset="compact"), font_ref=missing)
+                with patch("wordplotter.app.glyph") as preset:
+                    window._restore_project(project, Path(temporary) / "missing.paperplot")
+                    self.wait_for(lambda: "缺少字库" in window.footer.text())
+                    preset.assert_not_called()
+                self.assertEqual(window._current_project().font_ref, missing)
+                self.assertIsNone(window.result)
+                self.assertFalse(window.export_button.isEnabled() or window.run_button.isEnabled())
             finally:
                 window._mark_saved()
                 window.close()

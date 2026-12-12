@@ -156,3 +156,58 @@ def test_truncated_gfont_archive_is_rejected(tmp_path):
     path.write_bytes(_plain_gfont({65: pack(">3HI", 65, 0, 0, 0)})[:-12])
     with pytest.raises(ValueError, match="Malformed plain v3 .gfont"):
         load_gfont(path)
+
+
+def _v5_gfont(records):
+    archive_data = BytesIO()
+    with ZipFile(archive_data, "w", compression=ZIP_DEFLATED) as archive:
+        for codepoint, record in records.items():
+            archive.writestr(str(codepoint), record)
+    metadata = b"PK\x03\x04opaque"
+    preview = pack(">HI2fIB", 65, 2, 0, 0, 1, 0)
+    return pack(">II", 5, len(metadata)) + metadata + pack(">I", 1) + preview + archive_data.getvalue()
+
+
+def test_v5_loads_glyphs_beyond_preview_and_keeps_single_point_dots(tmp_path):
+    path = tmp_path / "v5.gfont"
+    path.write_bytes(_v5_gfont({
+        65: pack(">HI6fI3B", 65, 6, 0, 0, 4, 8, 2, 4, 3, 0, 1, 0),
+        66: pack(">HI4fI2B", 66, 4, 0, 0, 2, 4, 2, 0, 1),
+        0xD800: pack(">HI2fIB", 0xD800, 2, 200, 400, 1, 0),
+    }))
+    glyphs = load_gfont(path)
+    assert glyphs.keys() == {"A", "B"}
+    line, dot = glyphs["A"]
+    assert len(dot) == 1
+    assert glyphs["B"] == ((line[0], dot[0]),)
+    assert line[1][1] - line[0][1] == pytest.approx(.92)
+    assert line[1][0] - line[0][0] == pytest.approx(.46)
+
+
+def test_v5_rejects_truncated_metadata_and_missing_glyph_archive(tmp_path):
+    path = tmp_path / "invalid-v5.gfont"
+    path.write_bytes(pack(">II", 5, 4096) + b"PK")
+    with pytest.raises(ValueError, match="metadata length"):
+        load_gfont(path)
+    path.write_bytes(pack(">III", 5, 0, 0))
+    with pytest.raises(ValueError, match="Missing .gfont glyph archive"):
+        load_gfont(path)
+
+
+def test_v5_extreme_record_does_not_shrink_other_han_or_enlarge_punctuation(tmp_path):
+    path = tmp_path / "scale.gfont"
+    records = {c: pack(">HI4fI2B", c, 4, -40, -72, 40, 8, 2, 0, 1)
+               for c in range(0x4E00, 0x4E00 + 50)}
+    extreme, dot = ord("龙"), ord("。")
+    records[extreme] = pack(">HI4fI2B", extreme, 4, -4000, -2000, 4000, 2000, 2, 0, 1)
+    records[dot] = pack(">HI4fI2B", dot, 4, -32, -2, -30, 0, 2, 0, 1)
+    path.write_bytes(_v5_gfont(records))
+    glyphs = load_gfont(path)
+    first, last = glyphs["一"][0]
+    assert last[1] - first[1] == pytest.approx(.92)
+    first, last = glyphs["龙"][0]
+    assert last[0] - first[0] == pytest.approx(1.)
+    assert last[1] - first[1] == pytest.approx(.5)
+    first, last = glyphs["。"][0]
+    assert 0 < last[1] - first[1] < .03
+    assert first[1] > .8

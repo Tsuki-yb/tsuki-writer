@@ -46,6 +46,8 @@ jobs:
           $exe = Join-Path $location 'TsukiWriter.exe'
           $smoke = Start-Process $exe -ArgumentList ('--self-test "' + $report + '"') -WindowStyle Hidden -Wait -PassThru
           if ($smoke.ExitCode -ne 0 -or -not (Get-Content $report -Raw | ConvertFrom-Json).ok) { throw 'Installed application self-test failed' }
+          python -X utf8 tools/check_mcp.py --server (Join-Path $location 'TsukiWriter-MCP.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Installed MCP service check failed' }
           $uninstaller = Get-Item (Join-Path $location 'unins*.exe')
           $uninstall = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'Silent uninstall failed' }
