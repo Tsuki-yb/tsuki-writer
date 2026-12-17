@@ -13,7 +13,7 @@ from typing import Literal
 import serial
 from serial.tools import list_ports as serial_ports
 
-from .model import DEFAULT_PEN_LIFT_MM, MAX_PEN_LIFT_MM, Page, Point, Strokes
+from .model import DEFAULT_PEN_LIFT_MM, MAX_PEN_LIFT_MM, Page, Point, Stroke, Strokes
 
 
 class GrblError(RuntimeError):
@@ -47,7 +47,7 @@ class GrblConfig:
 
 Position = tuple[float, float, float]
 Cancel = Callable[[], bool] | Event | None
-PlotPhase = Literal["running", "pausing", "paused", "resuming"]
+PlotPhase = Literal["running", "pausing", "paused", "parked", "resuming"]
 
 
 @dataclass(frozen=True)
@@ -65,6 +65,8 @@ _ACK_TIMEOUT = 2.4
 _STATUS_TIMEOUT = 1.8
 _FINISH_TIMEOUT = 30.0
 _HOLD_TIMEOUT = 4.0
+_MAX_PAUSE_LINES = 48
+_MAX_PAUSE_DRAW_SECONDS = .35
 _POSITION_TOL = 0.03
 _ENVELOPE_TOL = 0.04
 _OFFSET_TOL = 0.01
@@ -135,7 +137,28 @@ def _page_strokes(page: Page, config: GrblConfig) -> Strokes:
     return tuple(tuple((x - origin_x, y - origin_y) for x, y in stroke) for stroke in strokes)
 
 
-def _page_program(strokes: Strokes, config: GrblConfig, origin_xy: Point) -> tuple[str, ...]:
+# Command count -> (raised work position, incoming stroke). Counts include
+# commands already in the controller, even if their ok is still in flight.
+_Lifts = dict[int, tuple[Position, Stroke]]
+
+
+def _next_lift(lifts: _Lifts, sent: int, feed: float) -> tuple[int, Position] | None:
+    # Bound extra drawing after a pause request. Long paths use GRBL feed hold.
+    for stop in range(sent, sent + _MAX_PAUSE_LINES + 1):
+        if stop in lifts:
+            position, stroke = lifts[stop]
+            remaining = stop - sent  # includes the final pen-up command
+            if remaining > 1:
+                points = stroke[-remaining:]
+                distance = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+                if distance > feed * _MAX_PAUSE_DRAW_SECONDS / 60:
+                    return None
+            return stop, position
+    return None
+
+
+def _page_program(strokes: Strokes, config: GrblConfig, origin_xy: Point,
+                  lifts: _Lifts | None = None) -> tuple[str, ...]:
     ox, oy = origin_xy
     _finite(ox, "Origin X")
     _finite(oy, "Origin Y")
@@ -150,11 +173,19 @@ def _page_program(strokes: Strokes, config: GrblConfig, origin_xy: Point) -> tup
         y = _finite(oy - point[1], "Work Y")
         return f"X{_xy_number(x)}Y{_xy_number(y)}"
 
+    def record_lift(point: Point, stroke: Stroke = ()) -> None:
+        if lifts is not None:
+            lifts[len(lines)] = ((ox + point[0], oy - point[1], up), stroke)
+
     lines = ["G21", "G90", feed, pen_up, pen_up]
+    record_lift((0, 0))
     for stroke in strokes:
-        lines.extend((f"G0 {xy(stroke[0])}{feed}", pen_down))
+        lines.append(f"G0 {xy(stroke[0])}{feed}")
+        record_lift(stroke[0])
+        lines.append(pen_down)
         lines.extend(f"G1 {xy(point)}{feed}" for point in stroke[1:])
         lines.append(pen_up)
+        record_lift(stroke[-1], stroke)
     lines.append(f"G90G0 {xy((0, 0))}")
     if up != reference:
         lines.append(f"G1G90 Z{_number(reference, decimal=True)}{z_feed}")
@@ -486,6 +517,8 @@ def _send_program(
     pause: Event | None = None,
     on_phase: Callable[[PlotPhase], None] | None = None,
     startup_empty: bool = False,
+    lifts: _Lifts | None = None,
+    feed: float = 0,
 ) -> ControllerStatus:
     # With no Bf report, use the one-line-at-a-time GRBL protocol.
     reported_rx = serial_buffer[1] if serial_buffer is not None else None
@@ -501,7 +534,7 @@ def _send_program(
     next_poll = started + _POLL_INTERVAL
     last_ack = started
     poll_sent = None
-    final_poll = False
+    polled_after_acks = False
     motion_sent = False
     message = None
     completion = None
@@ -509,13 +542,18 @@ def _send_program(
     polled_phase = phase
     phase_deadline = None
     resume_ready = False
+    resume_poll = False
+    stop_at = total
+    park_position = None
+    held_position = None
 
     def set_phase(value: PlotPhase) -> None:
         nonlocal phase, phase_deadline, next_poll, resume_ready
         phase = value
         now = time.monotonic()
-        phase_deadline = now + _HOLD_TIMEOUT if phase in ("pausing", "resuming") else None
-        next_poll = now + _POLL_INTERVAL
+        waiting_for_hold = phase == "pausing" and park_position is None
+        phase_deadline = now + _HOLD_TIMEOUT if waiting_for_hold or phase == "resuming" else None
+        next_poll = now if phase == "resuming" else now + _POLL_INTERVAL
         resume_ready = False
         if on_phase is not None:
             on_phase(phase)
@@ -538,23 +576,38 @@ def _send_program(
                         on_progress(accepted, total)
                 elif message.startswith("<"):
                     report = _parse_report(message, motion.scale)
-                    status = motion.check(report, holding=phase != "running" and motion_sent)
+                    holding = phase != "running" and motion_sent and park_position is None
+                    status = motion.check(report, holding=holding)
                     if completion is not None and status.state != "Idle":
                         raise GrblError("GRBL reported motion after reaching Idle at the destination.")
-                    if phase == "paused" and status.state != ("Hold:0" if motion_sent else "Idle"):
-                        raise GrblError(f"GRBL left the confirmed pause: {status.state}.")
+                    if phase in ("paused", "parked"):
+                        if status.state != ("Hold:0" if holding else "Idle"):
+                            raise GrblError(f"GRBL left the confirmed pause: {status.state}.")
+                        if not _near(status.mpos, held_position):
+                            raise GrblError("GRBL pause position changed.")
+                        if not holding:
+                            _check_idle(report)
                     current_poll = poll_sent is not None and polled_phase == phase
                     if poll_sent is not None:
                         poll_sent = None
                     if current_poll:
-                        if phase == "pausing" and status.state == "Hold:0":
+                        if phase == "pausing" and park_position is not None:
+                            if polled_after_acks and status.state == "Idle":
+                                _check_idle(report)
+                                if not _near(status.wpos, park_position):
+                                    raise GrblError("GRBL did not reach the planned pause position.")
+                                held_position = status.mpos
+                                set_phase("parked")
+                        elif phase == "pausing" and status.state == "Hold:0":
+                            held_position = status.mpos
                             set_phase("paused")
-                        elif phase == "paused":
-                            resume_ready = not pause.is_set()
+                        elif phase in ("paused", "parked"):
+                            resume_ready = resume_poll and not pause.is_set()
                         elif phase == "resuming" and status.state in ("Idle", motion.running_state):
                             last_ack = time.monotonic()
                             set_phase("running")
-                        elif phase == "running" and final_poll and status.state == "Idle":
+                        elif phase in ("running", "pausing") and polled_after_acks and status.state == "Idle":
+                            # The final return can finish before a late hold takes effect.
                             _check_idle(report)
                             if not _near(status.mpos, motion.end):
                                 raise GrblError(f"GRBL stopped away from the expected position: {status.mpos}.")
@@ -568,23 +621,37 @@ def _send_program(
             if phase == "running" and pause is not None and pause.is_set():
                 _check_cancel(cancel)
                 if motion_sent:
-                    link.send(b"!")
+                    lift = _next_lift(lifts, sent, feed) if lifts else None
+                    if lift is not None:
+                        stop_at, park_position = lift
+                    else:
+                        link.send(b"!")
                     set_phase("pausing")
                 else:
+                    held_position = motion.start
                     set_phase("paused")
-            elif phase == "paused" and resume_ready and not pause.is_set():
-                _check_cancel(cancel)
-                if motion_sent:
-                    link.send(b"~")
-                    set_phase("resuming")
+            elif phase in ("paused", "parked") and not pause.is_set():
+                if not resume_ready:
+                    # A reply already in flight when Continue was pressed cannot
+                    # certify the current XYZ or the controller's hold state.
+                    next_poll = 0.0
                 else:
-                    set_phase("running")
+                    _check_cancel(cancel)
+                    if phase == "paused" and motion_sent:
+                        link.send(b"~")
+                        set_phase("resuming")
+                    else:
+                        stop_at, park_position = total, None
+                        last_ack = time.monotonic()
+                        set_phase("resuming")
+                        set_phase("running")
 
             now = time.monotonic()
-            if phase == "running":
+            draining = phase == "pausing" and park_position is not None
+            if phase == "running" or draining:
                 if pending and now - last_ack >= _ACK_TIMEOUT:
                     raise GrblError("Timed out waiting for GRBL acknowledgments.")
-                if accepted == total and now - last_ack >= _FINISH_TIMEOUT:
+                if accepted == stop_at and now - last_ack >= _FINISH_TIMEOUT:
                     raise GrblError("Timed out waiting for GRBL motion to finish.")
             if phase_deadline is not None and now >= phase_deadline:
                 raise GrblError(f"Timed out waiting for GRBL to confirm {phase}.")
@@ -594,15 +661,16 @@ def _send_program(
                 link.send(b"?")
                 poll_sent = now
                 next_poll = now + _POLL_INTERVAL
-                final_poll = accepted == total
+                polled_after_acks = accepted == stop_at
                 polled_phase = phase
+                resume_poll = phase in ("paused", "parked") and not pause.is_set()
 
-            if phase != "running" or (pause is not None and pause.is_set()):
+            if not draining and (phase != "running" or (pause is not None and pause.is_set())):
                 message = link.read(wait=True)
                 continue
 
             chunk = bytearray()
-            while sent < total and (reported_rx is not None or not pending):
+            while sent < stop_at and (reported_rx is not None or not pending):
                 command = commands[sent]
                 if occupied + len(command) > window:
                     break
@@ -618,6 +686,8 @@ def _send_program(
                 link.send(bytes(chunk))
             message = link.read(wait=True)
     except GrblCancelled as exc:
+        if phase == "parked":
+            raise GrblCancelled("Stopped at confirmed pen lift.", queue_cleared=True) from exc
         if not motion_sent:
             raise
         try:
@@ -648,8 +718,13 @@ def stream_page(
     pause: Event | None = None,
     on_phase: Callable[[PlotPhase], None] | None = None,
     serial_factory=None,
+    pause_at_lift: bool = False,
 ) -> ControllerStatus:
-    """Plot from the confirmed pen-up XYZ. Progress counts accepted G-code lines."""
+    """Plot from the confirmed pen-up XYZ. Progress counts accepted G-code lines.
+
+    The desktop requests pause_at_lift to stop on a nearby raised waypoint.
+    Direct callers retain immediate feed hold as the default.
+    """
     if confirmed is not True:
         raise GrblError("Confirm the pen is aligned and the plot area is clear before streaming.")
     _check_cancel(cancel)
@@ -677,11 +752,12 @@ def stream_page(
             (min_x, -max_y, min(0.0, up - z)),
             (max_x, -min_y, max(0.0, down - z)),
         )
-        commands = _encode(_page_program(strokes, config, (x, y)), window)
+        lifts = {} if pause_at_lift and pause is not None else None
+        commands = _encode(_page_program(strokes, config, (x, y), lifts), window)
         startup_empty = cancel is not None and set(link.request(b"$N\n", cancel)) == {"$N0=", "$N1="}
         return _send_program(
             link, commands, window, motion, serial_buffer=buffer, cancel=cancel, on_progress=on_progress,
-            pause=pause, on_phase=on_phase, startup_empty=startup_empty,
+            pause=pause, on_phase=on_phase, startup_empty=startup_empty, lifts=lifts, feed=config.feed_mm_min,
         )
 
 

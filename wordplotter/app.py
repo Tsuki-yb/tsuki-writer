@@ -3,7 +3,8 @@ import os
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from threading import Event
+from multiprocessing import get_context
+from multiprocessing.synchronize import Event
 from typing import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QSize, QStandardPaths, Qt, QThreadPool, QTimer, Signal, Slot
@@ -16,7 +17,8 @@ from PySide6.QtWidgets import (
 
 from .font import FONT_PRESETS, glyph
 from .font_dialog import FontPreviewDialog, HandwritingDialog, font_edition
-from .grbl import GrblCancelled, GrblConfig, PlotPhase, jog_xy, list_ports, query_controller, stream_page
+from .grbl import GrblCancelled, GrblConfig, PlotPhase, jog_xy, list_ports, query_controller
+from .plot_worker import stream_page
 from .layout import (
     MAX_LINES_PER_PAGE, Block, DocumentInput, LayoutResult, LayoutSettings, document_summary_text,
     layout_document, parse_text, read_document,
@@ -103,6 +105,10 @@ def device_error_text(detail: str) -> str:
         return "串口无法打开，可能正被其他软件占用。请关闭占用串口的程序，再读取设备状态。"
     if "expected grbl idle" in message or "planner is not confirmed empty" in message:
         return "控制器忙碌、暂停或仍有排队指令。请在机器端结束旧任务，再确认状态为 Idle。"
+    if "pause position" in message or "offset changed" in message:
+        return "停笔坐标或工作原点已变化，已中止续写。请检查设备状态，再重新对位。"
+    if "serial writer exited" in message:
+        return "串口发送进程意外退出。请先确认设备已停止，再检查控制器状态。"
     if "left the confirmed pause" in message or "confirm pausing" in message or "confirm resuming" in message:
         return "无法确认控制器完成暂停或继续。请检查机器状态后重新对齐纸张。"
     if "alarm" in message or "door:" in message:
@@ -1768,7 +1774,8 @@ class Workbench(QMainWindow):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        cancel, pause = Event(), Event()
+        context = get_context("spawn")
+        cancel, pause = context.Event(), context.Event()
         self.cancel, self.pause = cancel, pause
         self.last_plot = job
         self.plot_phase = ""
@@ -1804,9 +1811,13 @@ class Workbench(QMainWindow):
         if phase == "running":
             self.status_badge.setText("正在书写")
             self.motion_note.setText("正在执行本页书写指令。")
+        elif phase == "parked":
+            self.status_badge.setText("已暂停")
+            self.motion_note.setText("笔已抬起。请保持纸张和笔架位置，继续时将核对坐标。")
+            phase = "paused"
         elif phase == "paused":
             self.status_badge.setText("已暂停")
-            self.motion_note.setText("笔尖可能仍贴着纸面。继续前请保持纸张和笔架位置。")
+            self.motion_note.setText("已在当前轨迹上停稳，笔尖可能贴着纸面。请保持纸张和笔架位置。")
         self.plot_phase = phase
         self._update_actions()
 
@@ -1817,7 +1828,7 @@ class Workbench(QMainWindow):
             self.pause.set()
             self.plot_phase = "pausing"
             self.status_badge.setText("正在暂停")
-            self.motion_note.setText("等待控制器完成减速。")
+            self.motion_note.setText("等待抬笔或控制器减速停稳。需要中止任务时请点停止发送。")
         elif self.plot_phase == "paused":
             self.pause.clear()
             self.plot_phase = "resuming"

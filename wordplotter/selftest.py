@@ -3,6 +3,7 @@
 import json
 import os
 import traceback
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +15,8 @@ from docx import Document
 from . import __version__
 from .app import ASSETS, PROJECT_DIR, Workbench
 from .font import glyph
+from .grbl import GrblConfig, GrblError
+from .plot_worker import stream_page
 from .layout import LayoutSettings, layout_document, read_document
 from .molecule import molecule_shape
 from .project import export_pages, load_project
@@ -49,6 +52,18 @@ def run(report: Path) -> int:
                 raise RuntimeError(f"The Windows Qt platform plugin could not load: {windows.errorString()}")
         if not glyph("月") or not glyph("書"):
             raise RuntimeError("The bundled Chinese stroke data is missing")
+        # Exercise frozen multiprocessing including the error return path. An
+        # empty port is rejected at preflight, before creating a serial handle.
+        context = get_context("spawn")
+        try:
+            stream_page(window.result.pages[0], GrblConfig(port=""), confirmed=True,
+                        cancel=context.Event(), pause=context.Event(),
+                        on_phase=lambda _: None, on_progress=lambda *_: None)
+        except GrblError as error:
+            if "A serial port and positive baud rate are required" not in str(error):
+                raise
+        else:
+            raise RuntimeError("The serial worker accepted an empty port")
         if (PROJECT_DIR / "examples" / "纸面采样-P1.svg").read_text(encoding="utf-8") != sheet_svg():
             raise RuntimeError("The printable paper form and the input layout differ")
         paper = PaperSampleDialog(window)
