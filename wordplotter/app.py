@@ -10,7 +10,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QSize, QStandardPaths, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QFontDatabase, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMenuBar, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -227,6 +227,8 @@ class Workbench(QMainWindow):
         self.plot_phase: str = ""
         self.last_plot: PlotJob | None = None
         self.update_installer = None
+        self.available_update = None
+        self.dismissed_update = None
         self.timer = QTimer(self)
         self.timer.setInterval(240)
         self.timer.setSingleShot(True)
@@ -319,6 +321,14 @@ class Workbench(QMainWindow):
         footer_layout.setContentsMargins(16, 5, 16, 5)
         self.footer = ElidedLabel("离线编辑和预览不会打开串口。", "Footer")
         footer_layout.addWidget(self.footer, 1)
+        self.update_notice = button("", "Primary")
+        self.update_notice.clicked.connect(lambda: self._check_updates(self.available_update))
+        self.update_notice.hide()
+        footer_layout.addWidget(self.update_notice)
+        self.later_update = button("稍后")
+        self.later_update.clicked.connect(self._dismiss_update)
+        self.later_update.hide()
+        footer_layout.addWidget(self.later_update)
         outer.addWidget(footer_bar)
         self.setCentralWidget(central)
 
@@ -330,14 +340,38 @@ class Workbench(QMainWindow):
         menu.addAction(action)
         return action
 
-    def _check_updates(self):
+    def notify_update(self, candidate):
+        self.available_update = candidate
+        version = candidate.version if candidate is not None else None
+        self.update_action.setText(f"检查更新…（{version} 可用）" if version else "检查更新…")
+        if candidate:
+            self.update_notice.setText(f"发现新版本 v{version} · 查看更新")
+        self._refresh_update_notice()
+
+    def _dismiss_update(self):
+        if self.available_update is not None:
+            self.dismissed_update = self.available_update.version
+        self._refresh_update_notice()
+
+    def _refresh_update_notice(self):
+        if not hasattr(self, "update_notice"):
+            return
+        idle = all(job is None for job in (self.hardware_job, self.document_job, self.export_job))
+        visible = (idle and self.available_update is not None
+                   and self.dismissed_update != self.available_update.version)
+        self.update_notice.setVisible(visible)
+        self.later_update.setVisible(visible)
+
+    def _check_updates(self, candidate=None):
         if any(job is not None for job in (self.hardware_job, self.document_job, self.export_job)):
             return
-        dialog = UpdateDialog(self)
+        dialog = UpdateDialog(self, candidate=candidate)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted and dialog.installer is not None:
                 self.update_installer = dialog.installer
                 self.close()
+            elif candidate is not None:
+                self._dismiss_update()
         finally:
             self.update_installer = None
             dialog.deleteLater()
@@ -898,14 +932,44 @@ class Workbench(QMainWindow):
 
     def _open_project(self):
         chosen, _ = QFileDialog.getOpenFileName(self, "打开月书项目", "", "月书项目 (*.paperplot)")
-        if chosen and self._can_replace():
-            path = Path(chosen)
-            try:
-                state = load_project(path)
-            except (OSError, ValueError) as exc:
-                QMessageBox.warning(self, "无法打开项目", str(exc))
-                return
-            self._restore_project(state, path)
+        if chosen:
+            self._open_project_path(Path(chosen))
+
+    def _open_project_path(self, path):
+        if not self._can_replace():
+            return
+        try:
+            state = load_project(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "无法打开项目", str(exc))
+            return
+        self._restore_project(state, path)
+
+    def open_path(self, path, *, startup=False):
+        """Open an Explorer/command-line file using the normal import flows."""
+        path = Path(path).absolute()
+        if not path.is_file():
+            QMessageBox.warning(self, "无法打开文件", f"文件不存在或无法访问。\n{path}")
+            return
+        if any(job is not None for job in (self.hardware_job, self.document_job, self.export_job)):
+            QMessageBox.information(self, "月书正在处理任务", "请等待当前任务结束，再打开文件。")
+            return
+        suffix = path.suffix.casefold()
+        if suffix == ".paperplot":
+            self._open_project_path(path)
+        elif suffix in (".docx", ".txt", ".md"):
+            self._open_document_path(path)
+        elif suffix in (".svg", ".mol"):
+            if startup:
+                self._new_text()
+            if suffix == ".svg":
+                self._import_svg_path(path)
+            else:
+                self._import_molecule_source(path, DEFAULT_SIZE_MM)
+        elif suffix in (".twfont", ".gfont", ".psf", ".jsonl"):
+            self._import_font_paths([path])
+        else:
+            QMessageBox.warning(self, "不支持的文件类型", f"月书无法直接打开 {path.name}。")
 
     def _restore_project(self, state: ProjectState, path: Path):
         self.project_path = path
@@ -953,9 +1017,13 @@ class Workbench(QMainWindow):
 
     def _open(self):
         path, _ = QFileDialog.getOpenFileName(self, "导入写字文档", "", "写字文档 (*.docx *.txt *.md);;所有文件 (*)")
-        if path and self._can_replace():
+        if path:
+            self._open_document_path(Path(path))
+
+    def _open_document_path(self, path):
+        if self._can_replace():
             self.source_name.setText("读取中…")
-            self.document_job = self._submit("import", lambda report: (Path(path), read_document(Path(path))))
+            self.document_job = self._submit("import", lambda report: (path, read_document(path)))
             self._update_actions()
 
     def _new_text(self):
@@ -1057,7 +1125,9 @@ class Workbench(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(self, "导入成品字库（保留原版本与指纹）", "", FONT_FILE_FILTER)
         if not paths:
             return
+        self._import_font_paths(paths)
 
+    def _import_font_paths(self, paths):
         def load_fonts(report):
             references, failures = [], []
             for filename in paths:
@@ -1465,6 +1535,7 @@ class Workbench(QMainWindow):
     def _update_actions(self):
         busy = self.hardware_job is not None or self.document_job is not None
         self.update_action.setEnabled(not busy and self.export_job is None)
+        self._refresh_update_notice()
         count = len(self.result.pages) if self.result else 0
         ready = bool(count and self._page().strokes and not self.preview_dirty)
         edit_scope = self._layout_edit_scope()
@@ -1598,7 +1669,9 @@ class Workbench(QMainWindow):
         chosen, _ = QFileDialog.getOpenFileName(self, "导入 SVG 矢量图", "", "SVG (*.svg)")
         if not chosen:
             return
-        path = Path(chosen)
+        self._import_svg_path(Path(chosen))
+
+    def _import_svg_path(self, path):
         self.document_job = self._submit("svg", lambda report: (path, import_svg(path)))
         self.footer.setText("正在提取 SVG 笔画…")
         self._update_actions()
@@ -1669,8 +1742,10 @@ class Workbench(QMainWindow):
             return
 
         source = smiles.text().strip() if inputs.currentIndex() == 0 else Path(mol_file.text())
+        self._import_molecule_source(source, size.value())
+
+    def _import_molecule_source(self, source, longest_edge):
         name = source.stem if isinstance(source, Path) else f"结构图 · {source[:28]}"
-        longest_edge = size.value()
         self.document_job = self._submit("molecule", lambda report: (molecule_shape(source, longest_edge), name))
         self.footer.setText("正在生成化学结构笔画…")
         self._update_actions()
@@ -1846,6 +1921,11 @@ class Workbench(QMainWindow):
     def closeEvent(self, event):
         if self.update_installer is not None:
             if any(job is not None for job in (self.hardware_job, self.document_job, self.export_job)):
+                event.ignore()
+                return
+            if any(window is not self and isinstance(window, Workbench) and window.isVisible()
+                   for window in QApplication.topLevelWidgets()):
+                QMessageBox.information(self, "关闭其他文稿窗口", "请保存并关闭其他月书窗口，再安装更新。")
                 event.ignore()
                 return
             if not self._can_replace("退出月书并安装更新前，要保存项目修改吗？"):

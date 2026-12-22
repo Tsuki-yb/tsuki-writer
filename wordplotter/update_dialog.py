@@ -2,22 +2,74 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import SimpleQueue
-from threading import Event
+from queue import Empty, SimpleQueue
+from threading import Event, Thread
 
-from PySide6.QtCore import QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QObject, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout
 
 from . import __version__
 from .updates import download_installer, latest_release
 
 
-class UpdateDialog(QDialog):
+class UpdateMonitor(QObject):
+    """Check public releases without occupying the layout or device task pool."""
+
+    changed = Signal(object)
+    CHECK_INTERVAL_MS = 30 * 60 * 1000
+    RETRY_INTERVAL_MS = 5 * 60 * 1000
+
     def __init__(self, parent=None):
+        super().__init__(parent)
+        self.candidate = None
+        self.results = SimpleQueue()
+        self.schedule = QTimer(self, singleShot=True)
+        self.schedule.timeout.connect(self.check)
+        self.poll = QTimer(self, interval=200)
+        self.poll.timeout.connect(self._read_result)
+
+    def start(self):
+        self.schedule.start(3000)
+
+    def check(self):
+        if self.poll.isActive():
+            return
+        self.schedule.stop()
+        results = self.results
+
+        def check_release():
+            try:
+                results.put((True, latest_release(__version__)[1]))
+            except Exception:
+                # A failed background check is retried quietly. The manual
+                # update dialog continues to report diagnostics on request.
+                results.put((False, None))
+
+        Thread(target=check_release, name="release-check", daemon=True).start()
+        self.poll.start()
+
+    def _read_result(self):
+        try:
+            success, candidate = self.results.get_nowait()
+        except Empty:
+            return
+        self.poll.stop()
+        if success:
+            if candidate != self.candidate:
+                self.candidate = candidate
+                self.changed.emit(candidate)
+            self.schedule.start(self.CHECK_INTERVAL_MS)
+        else:
+            self.schedule.start(self.RETRY_INTERVAL_MS)
+
+
+class UpdateDialog(QDialog):
+    def __init__(self, parent=None, *, candidate=None):
         super().__init__(parent)
         self.setWindowTitle("检查月书更新")
         self.setMinimumWidth(380)
-        self.candidate = self.installer = None
+        self.candidate = candidate
+        self.installer = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="release")
         self.cancel = Event()
         self.progress_values = SimpleQueue()
@@ -44,7 +96,16 @@ class UpdateDialog(QDialog):
 
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self._poll)
-        self._advance()
+        if self.candidate is None:
+            self._advance()
+        else:
+            self.bar.hide()
+            self._show_candidate()
+
+    def _show_candidate(self):
+        version, size = self.candidate.version, self.candidate.size
+        self.status.setText(f"可更新到 {version}。Windows x64 安装包约 {size / 2**20:.1f} MiB。")
+        self.action.setText("下载更新")
 
     def _advance(self):
         if self.installer:
@@ -86,8 +147,7 @@ class UpdateDialog(QDialog):
                     self.status.setText("当前已是最新正式版。" if version == __version__
                                         else f"当前版本高于 GitHub 正式版 {version}。")
                     return
-                self.status.setText(f"可更新到 {version}。Windows x64 安装包约 {self.candidate.size / 2**20:.1f} MiB。")
-                self.action.setText("下载更新")
+                self._show_candidate()
             else:
                 self.installer = result
                 self.status.setText(f"月书 {self.candidate.version} 的安装包已通过 SHA-256 校验。")

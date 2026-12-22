@@ -71,9 +71,18 @@ def run(report: Path) -> int:
             raise RuntimeError("The paper importer accepted an empty reference sheet")
         paper.close()
 
-        sample = load_project(PROJECT_DIR / "examples" / "左页_表格与矢量图.paperplot")
+        sample_path = PROJECT_DIR / "examples" / "左页_表格与矢量图.paperplot"
+        sample = load_project(sample_path)
         if not sample.document or not sample.document.blocks:
             raise RuntimeError("The bundled project example is empty")
+        window.open_path(sample_path, startup=True)
+        poll.start(50)
+        QTimer.singleShot(10_000, loop.quit)
+        loop.exec()
+        poll.stop()
+        if (window.project_path != sample_path or window.document != sample.document
+                or window.project_dirty or not window.result or not window.result.pages[0].strokes):
+            raise RuntimeError("The project startup entry point did not restore the example")
         shape = import_svg(PROJECT_DIR / "examples" / "矢量测试图.svg").shape
         if not shape.strokes or not molecule_shape("Cn1c(=O)c2c(ncn2C)n(C)c1=O").strokes:
             raise RuntimeError("An SVG or RDKit stroke generator returned no paths")
@@ -119,7 +128,7 @@ def run(report: Path) -> int:
         window.close()
         app.processEvents()
         result.update(ok=True, pages=len(layout.pages), strokes=sum(len(page.strokes) for page in layout.pages),
-                      personal_font_samples=len(samples))
+                      personal_font_samples=len(samples), project_open=True)
     except Exception:
         result["error"] = traceback.format_exc()
     report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

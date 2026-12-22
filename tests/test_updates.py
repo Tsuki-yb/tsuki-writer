@@ -2,6 +2,7 @@ import hashlib
 from io import BytesIO
 import json
 import os
+from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock
 
@@ -178,4 +179,85 @@ def test_busy_and_unsaved_project_can_veto_installation(monkeypatch, tmp_path):
     finally:
         window.update_installer = None
         window.close()
+        app.processEvents()
+
+
+def test_monitor_retries_quietly_and_reports_only_new_candidate(monkeypatch):
+    app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+    check = Mock(side_effect=[OSError("offline"), ("0.10.0", RELEASE), ("0.10.0", RELEASE),
+                             ("0.11.0", replace(RELEASE, version="0.11.0"))])
+    monkeypatch.setattr(update_dialog, "latest_release", check)
+    monitor = update_dialog.UpdateMonitor()
+    notices = []
+    monitor.changed.connect(notices.append)
+
+    def run_check():
+        monitor.check()
+        for _ in range(100):
+            if not monitor.poll.isActive():
+                return
+            QTest.qWait(20)
+        pytest.fail("Background release check did not finish")
+
+    try:
+        run_check()
+        assert not notices and monitor.schedule.interval() == monitor.RETRY_INTERVAL_MS
+        run_check()
+        assert notices == [RELEASE] and monitor.schedule.interval() == monitor.CHECK_INTERVAL_MS
+        run_check()
+        assert notices == [RELEASE]
+        run_check()
+        assert notices[-1].version == "0.11.0" and len(notices) == 2
+    finally:
+        monitor.schedule.stop()
+        monitor.poll.stop()
+        app.processEvents()
+
+
+def test_notice_waits_until_idle_and_dismissal_is_per_version(monkeypatch, tmp_path):
+    app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+    monkeypatch.setattr("wordplotter.app.list_ports", lambda: [])
+    window = Workbench(fonts_path=tmp_path)
+    window.show()
+    request = Mock()
+    monkeypatch.setattr(window, "_check_updates", request)
+    try:
+        window.hardware_job = 42
+        window.notify_update(RELEASE)
+        assert window.update_notice.isHidden()
+        window.hardware_job = None
+        window._update_actions()
+        assert window.update_notice.isVisible()
+        window.update_notice.click()
+        request.assert_called_once_with(RELEASE)
+        window.later_update.click()
+        window.notify_update(RELEASE)
+        assert window.update_notice.isHidden() and "0.10.0" in window.update_action.text()
+        window.notify_update(replace(RELEASE, version="0.11.0"))
+        assert window.update_notice.isVisible()
+        window.notify_update(None)
+        assert window.update_notice.isHidden()
+    finally:
+        window.hardware_job = None
+        window.pool.waitForDone(5000)
+        app.processEvents()
+        window._mark_saved()
+        window.close()
+        app.processEvents()
+
+
+def test_candidate_dialog_waits_for_download_click(monkeypatch):
+    app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+    check = Mock()
+    download = Mock()
+    monkeypatch.setattr(update_dialog, "latest_release", check)
+    monkeypatch.setattr(update_dialog, "download_installer", download)
+    dialog = update_dialog.UpdateDialog(candidate=RELEASE)
+    try:
+        assert "0.10.0" in dialog.status.text()
+        assert dialog.action.text() == "下载更新"
+        check.assert_not_called()
+        download.assert_not_called()
+    finally:
+        dialog.reject()
         app.processEvents()
