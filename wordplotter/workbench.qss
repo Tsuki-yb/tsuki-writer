@@ -562,3 +562,20 @@ QToolTip {
     border: 1px solid #75664e;
     padding: 4px;
 }
+
+QSlider#InkSlider:horizontal { min-height: 21px; }
+QSlider#InkSlider::groove:horizontal {
+    height: 5px;
+    background: #e1d8c8;
+    border-radius: 2px;
+}
+QSlider#InkSlider::sub-page:horizontal { background: #657b54; border-radius: 2px; }
+QSlider#InkSlider::handle:horizontal {
+    background: #fffdf7;
+    border: 3px solid #627950;
+    width: 10px;
+    margin: -5px 0;
+    border-radius: 8px;
+}
+QSlider#InkSlider::handle:horizontal:hover { border-color: #b57939; }
+QSlider#InkSlider::handle:horizontal:disabled { border-color: #aaa394; }

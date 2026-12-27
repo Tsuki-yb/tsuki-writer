@@ -19,6 +19,8 @@ from .font import FONT_PRESETS, glyph
 from .font_dialog import FontPreviewDialog, HandwritingDialog, font_edition
 from .grbl import GrblCancelled, GrblConfig, PlotPhase, jog_xy, list_ports, query_controller
 from .plot_worker import stream_page
+from .playback import Timeline
+from .recovery import Recovery
 from .layout import (
     MAX_LINES_PER_PAGE, Block, DocumentInput, LayoutResult, LayoutSettings, document_summary_text,
     layout_document, parse_text, read_document,
@@ -67,6 +69,7 @@ class TaskSignals(QObject):
     failed = Signal(int, str, str)
     progress = Signal(int, int, int)
     phase = Signal(int, str)
+    trace = Signal(int, object)
 
 
 class Task(QRunnable):
@@ -82,7 +85,8 @@ class Task(QRunnable):
                 self.signals.progress.emit(self.number, done, total)
 
             if self.kind == "print":
-                result = self.execute(progress, lambda phase: self.signals.phase.emit(self.number, phase))
+                result = self.execute(progress, lambda phase: self.signals.phase.emit(self.number, phase),
+                                      lambda sample: self.signals.trace.emit(self.number, sample))
             else:
                 result = self.execute(progress)
         except GrblCancelled as exc:
@@ -105,6 +109,8 @@ def device_error_text(detail: str) -> str:
         return "串口无法打开，可能正被其他软件占用。请关闭占用串口的程序，再读取设备状态。"
     if "expected grbl idle" in message or "planner is not confirmed empty" in message:
         return "控制器忙碌、暂停或仍有排队指令。请在机器端结束旧任务，再确认状态为 Idle。"
+    if "recovery position changed" in message:
+        return "定位后笔架坐标发生变化，已取消联动。请重新复位，或手动对准原起点。"
     if "pause position" in message or "offset changed" in message:
         return "停笔坐标或工作原点已变化，已中止续写。请检查设备状态，再重新对位。"
     if "serial writer exited" in message:
@@ -190,6 +196,7 @@ class Workbench(QMainWindow):
         if fonts_path is None:
             data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
             fonts_path = Path(data) / "TsukiWriter" / "fonts"
+        self.recovery_path = Path(fonts_path).parent / "last-writing.json"
         self.font_library = FontLibrary(fonts_path)
         self.font_editions = {}
         self.setWindowTitle("月书 · Tsuki Writer")
@@ -500,6 +507,8 @@ class Workbench(QMainWindow):
         self.view = PaperView()
         self.view.item_moved.connect(self._move_page_item)
         layout.addWidget(self.view, 1)
+        self.timeline = Timeline(self.view)
+        layout.addWidget(self.timeline)
         bottom = QHBoxLayout()
         bottom.setContentsMargins(12, 7, 12, 5)
         bottom.setSpacing(5)
@@ -853,12 +862,15 @@ class Workbench(QMainWindow):
         equipment_layout.addLayout(controls)
         self.progress = QProgressBar()
         self.progress.setAccessibleName("书写指令发送进度")
+        self.progress.setToolTip("串口接收进度。纸面实时笔迹请看预览下方的进度条。")
         self.progress.setRange(0, 100)
         self.progress.setTextVisible(False)
         equipment_layout.addWidget(self.progress)
         self.motion_note = label("未连接。装笔、放纸后，将笔尖对准预览绿点对应的纸角。", "MotionNote")
         self.motion_note.setWordWrap(True)
         equipment_layout.addWidget(self.motion_note)
+        equipment_layout.addWidget(label("定位与补写", "SectionTitle"))
+        self.recovery = Recovery(self, equipment_layout, self.recovery_path)
         equipment_layout.addStretch(1)
         return equipment
 
@@ -870,6 +882,7 @@ class Workbench(QMainWindow):
         task.signals.failed.connect(self._failed, connections)
         task.signals.progress.connect(self._progress, connections)
         task.signals.phase.connect(self._plot_phase_changed, connections)
+        task.signals.trace.connect(self._trace_received, connections)
         self.tasks[task.number] = task
         self.pool.start(task)
         return task.number
@@ -1354,12 +1367,17 @@ class Workbench(QMainWindow):
             self.status_badge.setText(f"控制器 · {value.state}")
             height = f"，工作 Z={value.wpos[2]:.3f} mm" if value.wpos and len(value.wpos) > 2 else ""
             self.motion_note.setText(f"{'点动完成。' if kind == 'jog' else ''}控制器报告 {value.state}{height}。串口已关闭。")
-        elif kind == "print":
+        elif kind in {"home", "seek", "break", "align"}:
             self._clear_hardware_job()
-            self.status_badge.setText("本页已完成")
+            self.recovery.positioned(kind, value)
+        elif kind == "print":
+            partial = self.timeline.limit < self.timeline.count
+            self.recovery.finish(value)
+            self._clear_hardware_job()
+            self.status_badge.setText("补写已完成" if partial else "本页已完成")
             self.progress.setValue(100)
-            self.motion_note.setText("控制器已完成本页，回到起点。换纸、对齐后可选择下一页。")
-            self.footer.setText("本页已完成发送，串口已释放。请检查实际笔迹。")
+            self.motion_note.setText("已回到起点。可复位后拖动进度条补写，或换纸对齐下一页。")
+            self.footer.setText("书写已完成，串口已释放。请检查实际笔迹。")
         self._update_actions()
 
     @Slot(int, str, str)
@@ -1387,13 +1405,16 @@ class Workbench(QMainWindow):
             self.export_job = None
             QMessageBox.warning(self, "导出未完成", detail)
         else:
-            motion = self.hardware_kind in {"jog", "print"}
+            motion = self.hardware_kind in {"jog", "print", "home", "break", "seek"}
+            if self.hardware_kind == "print":
+                self.recovery.finish()
+            self.recovery.disarm()
             stopping = self.cancel is not None and self.cancel.is_set()
             self._clear_hardware_job()
             self.footer.setText(detail)
             if kind == "stopped":
                 self.status_badge.setText("已停止 · 设备空闲")
-                self.motion_note.setText("旧任务已清空。请将笔尖调到起始抬笔高度、重新对齐纸角，再书写或复写。")
+                self.motion_note.setText("队列已清空。可回到中断点或复位补写。重新书写整页前请先对准起点和抬笔高度。")
                 self.footer.setText("控制器已空闲，串口已释放。")
             elif kind == "cancelled":
                 self.status_badge.setText("书写已中止")
@@ -1417,6 +1438,8 @@ class Workbench(QMainWindow):
         self.hardware_kind = ""
         self.cancel = self.pause = None
         self.plot_phase = ""
+        if self.recovery.page is not self._page() and self.recovery.job is None:
+            self._show_page()
 
     def _warnings(self, warnings):
         if not warnings:
@@ -1512,6 +1535,8 @@ class Workbench(QMainWindow):
         page = self._page()
         settings = self.preview_settings
         self.line_grid.setEnabled(page is not None and settings is not None and settings.line_pitch_mm is not None)
+        if self.recovery.job and self.recovery.job.page is not page:
+            page, settings = self.recovery.job.page, None
         self.view.show_page(
             page, settings, guides=self.guides.isChecked(), grid=self.line_grid.isChecked(),
             travel=self.show_travel.isChecked(), preserve_view=preserve_view,
@@ -1520,12 +1545,14 @@ class Workbench(QMainWindow):
         self.page_badge.setText(f"{self.page_index + 1} / {count}" if count else "— / —")
         note = f"{page.width_mm:g} × {page.height_mm:g} mm  ·  {len(page.strokes)} 笔  ·  起笔：{page_corner(page)}" if page else "没有可预览页面"
         if page:
-            positions = self.layout_moves.get((self.page_index, self.page_keys[self.page_index]), {})
+            positions = self.layout_moves.get((self.page_index, self.page_keys[self.page_index]), {}) if self.page_keys else {}
             adjusted = sum(item < len(page.items) for item in positions)
             if adjusted:
                 note += f"  ·  已调整 {adjusted} 处"
         self.geometry_note.setText(note)
         self._update_actions()
+        if self.timeline.live or self.timeline.linked or (self.timeline.cursor and not self.drag_layout_button.isChecked()):
+            self.timeline.show_cursor(self.timeline.cursor)
 
     def _navigate(self, direction):
         if self.result and 0 <= self.page_index + direction < len(self.result.pages):
@@ -1552,7 +1579,7 @@ class Workbench(QMainWindow):
         self.inspect.setEnabled(not busy)
         can_stop = self.cancel is not None and not self.cancel.is_set()
         can_pause = can_stop and self.plot_phase in {"running", "paused"}
-        self.top_pause.setVisible(self.cancel is not None)
+        self.top_pause.setVisible(self.hardware_kind == "print")
         for control in (self.pause_button, self.top_pause):
             control.setText("继续" if self.plot_phase in {"paused", "resuming"} else "暂停")
             control.setEnabled(can_pause)
@@ -1576,6 +1603,11 @@ class Workbench(QMainWindow):
         self.batch_gcode.setEnabled(bool(count and not self.preview_dirty and self.export_job is None and not busy))
         self.left.setEnabled(not busy)
         self.settings_card.setEnabled(not busy)
+        self.recovery.update()
+        if self.timeline.linked:
+            self.run_button.setEnabled(False)
+            self.top_write.setEnabled(False)
+            self.rewrite_button.setEnabled(False)
 
     def _export(self):
         page = self._page()
@@ -1808,6 +1840,7 @@ class Workbench(QMainWindow):
         if not self.jog_enable.isChecked() or self.hardware_job is not None:
             return
         config = GrblConfig(port=self._config().port, feed_mm_min=240)
+        self.recovery.disarm()
         self.hardware_kind = "jog"
         self.hardware_job = self._submit("jog", lambda report: jog_xy(config, horizontal, vertical, confirmed=True))
         self.motion_note.setText("正在点动 1 mm…")
@@ -1849,14 +1882,27 @@ class Workbench(QMainWindow):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
+        self._launch_plot(job)
+
+    def _resume_plot(self, sample):
+        job = PlotJob(self._page(), self.page_index+1, self._config(), self.preview_settings.rotation)
+        self._launch_plot(job, sample)
+
+    def _launch_plot(self, job, resume=None):
+        page, config = job.page, job.config
+        self.drag_layout_button.setChecked(False)
+        self.recovery.begin(job, resume)
         context = get_context("spawn")
         cancel, pause = context.Event(), context.Event()
         self.cancel, self.pause = cancel, pause
         self.last_plot = job
         self.plot_phase = ""
         self.hardware_kind = "print"
-        self.hardware_job = self._submit("print", lambda report, phase: stream_page(
-            page, config, confirmed=True, cancel=cancel, pause=pause, on_progress=report, on_phase=phase))
+        self.hardware_job = self._submit("print", lambda report, phase, trace: stream_page(
+            page, config, confirmed=True, cancel=cancel, pause=pause, on_progress=report, on_phase=phase,
+            on_trace=trace, resume=resume))
+        if self._page() is not page:
+            self._show_page()
         self.status_badge.setText("设备检查中")
         self.motion_note.setText("正在读取控制器状态和本次书写起点…")
         self.progress.setValue(0)
@@ -1866,6 +1912,11 @@ class Workbench(QMainWindow):
         message = "发现排版提示。请先确认没有缺字、未支持的公式或被忽略的内容。\n\n" + "\n".join(self.result.warnings[:5])
         return QMessageBox.question(self, "确认预览提示", message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+    @Slot(int, object)
+    def _trace_received(self, number, sample):
+        if number == self.hardware_job and self.hardware_kind == "print":
+            self.recovery.observe(sample)
 
     @Slot(int, int, int)
     def _progress(self, number, accepted, total):
@@ -1894,6 +1945,8 @@ class Workbench(QMainWindow):
             self.status_badge.setText("已暂停")
             self.motion_note.setText("已在当前轨迹上停稳，笔尖可能贴着纸面。请保持纸张和笔架位置。")
         self.plot_phase = phase
+        if phase == "paused":
+            self.timeline.follow(self.timeline.target, animate=False)
         self._update_actions()
 
     def _toggle_pause(self):

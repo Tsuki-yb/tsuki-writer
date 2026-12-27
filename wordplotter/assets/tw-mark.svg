@@ -1,20 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <title>Tsuki Writer</title>
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#3e517c"/>
-      <stop offset="1" stop-color="#1c2948"/>
+      <stop offset="0" stop-color="#10195c"/>
+      <stop offset="1" stop-color="#070923"/>
     </linearGradient>
-    <linearGradient id="moon" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffe3ab"/>
-      <stop offset="1" stop-color="#efbc71"/>
+    <linearGradient id="trajectory" gradientUnits="userSpaceOnUse" x1="30" y1="23" x2="65" y2="109">
+      <stop offset="0" stop-color="#15ebfa"/>
+      <stop offset=".46" stop-color="#389ef3"/>
+      <stop offset=".75" stop-color="#7965f3"/>
+      <stop offset="1" stop-color="#c52bf3"/>
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="46" height="46" rx="11" fill="url(#tile)" stroke="#8093bc" stroke-width="1.5"/>
-  <path d="M20.8 8.8a15.5 15.5 0 1 0 17 22.2A14 14 0 0 1 20.8 8.8Z" fill="url(#moon)"/>
-  <g transform="translate(30.5 22) rotate(45)">
-    <path d="M-4-7H4L5 0 0 8-5 0Z" fill="#f5f7ff"/>
-    <path d="M0 1V8" stroke="#263555" stroke-width="1.5"/>
-    <circle cy="0.5" r="1.4" fill="#263555"/>
+  <rect x="4" y="5" width="120" height="118" rx="24" fill="url(#tile)"/>
+  <path d="M86 24 C60 10 30 23 21 47 C11 70 24 98 48 106 C71 115 96 101 105 82 C93 96 74 101 55 92 C40 85 34 72 37 57 C40 36 63 17 86 24 Z"
+        fill="none" stroke="url(#trajectory)" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <g>
+    <circle cx="86.00" cy="24.00" r="3.6" fill="#27c3f6"/>
+    <circle cx="59.67" cy="18.40" r="3.25" fill="#1bdff9"/>
+    <circle cx="34.66" cy="28.34" r="3.25" fill="#1adff9"/>
+    <circle cx="19.62" cy="50.64" r="3.25" fill="#27c4f6"/>
+    <circle cx="19.91" cy="77.48" r="3.25" fill="#4296f3"/>
+    <circle cx="35.52" cy="99.39" r="3.25" fill="#835df3"/>
+    <circle cx="60.77" cy="108.74" r="3.25" fill="#bf30f3"/>
+    <circle cx="86.76" cy="101.82" r="3.25" fill="#c52bf3"/>
+    <circle cx="105.00" cy="82.00" r="3.6" fill="#a444f3"/>
+    <circle cx="81.91" cy="95.77" r="3.25" fill="#b23af3"/>
+    <circle cx="55.22" cy="92.10" r="3.25" fill="#865bf3"/>
+    <circle cx="37.34" cy="72.53" r="3.25" fill="#4691f3"/>
+    <circle cx="40.51" cy="45.87" r="3.25" fill="#2abef6"/>
+    <circle cx="59.42" cy="26.68" r="3.25" fill="#21d1f8"/>
   </g>
+  <path d="M49.5 88.7 C61 72.4 81.5 47.5 105.3 28.5 C95.8 48.2 72.1 70.1 55.5 83.1 L49.5 88.7Z" fill="#f9fcff"/>
+  <path d="M49.5 88.7 C69 75.7 75.7 81.2 88.8 84 C95.5 85.3 100.2 82.8 104.1 79.8 C95.3 87.6 85.9 86.5 76.7 84.1 C66.6 81.5 57.9 83.5 49.5 88.7Z" fill="#f9fcff"/>
 </svg>

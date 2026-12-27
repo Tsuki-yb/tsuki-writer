@@ -13,6 +13,7 @@ from typing import Literal
 import serial
 from serial.tools import list_ports as serial_ports
 
+from .tracking import PathTracker, Trace, portion, tail
 from .model import DEFAULT_PEN_LIFT_MM, MAX_PEN_LIFT_MM, Page, Point, Stroke, Strokes
 
 
@@ -431,6 +432,13 @@ def query_controller(config: GrblConfig) -> ControllerStatus:
         return status
 
 
+def read_reference(config: GrblConfig, *, cancel=None, serial_factory=None) -> ControllerStatus:
+    """Record a manually aligned paper corner only on an idle, empty planner."""
+    with _connect(config, serial_factory) as link:
+        status, _, _ = _initial_status(link, _report_scale(config), cancel, for_motion=True)
+        return status
+
+
 def _window(config: GrblConfig) -> int:
     if type(config.buffer_bytes) is not int or config.buffer_bytes <= 0:
         raise GrblError("The serial window must be a positive integer number of bytes.")
@@ -468,7 +476,7 @@ class _Motion:
         return status
 
 
-def _clear_cancelled_plot(link: _Link, scale: float, *, startup_empty: bool) -> None:
+def _clear_cancelled_plot(link: _Link, scale: float, *, startup_empty: bool) -> _Report:
     link.send(b"!")
     if not startup_empty:
         raise GrblError("Feed hold sent. GRBL startup blocks are not confirmed empty. Reset skipped.")
@@ -482,7 +490,8 @@ def _clear_cancelled_plot(link: _Link, scale: float, *, startup_empty: bool) -> 
             next_poll = now + _POLL_INTERVAL
         message = link.read(wait=True)
         if message is not None and message.startswith("<"):
-            state = _parse_report(message, scale).state
+            held_report = _parse_report(message, scale)
+            state = held_report.state
             if state == "Hold:0" and held:
                 break
             if state not in ("Idle", "Run", "Hold:0", "Hold:1"):
@@ -503,6 +512,7 @@ def _clear_cancelled_plot(link: _Link, scale: float, *, startup_empty: bool) -> 
 
     message, = link.request(b"?")
     _check_idle(_parse_report(message, scale))
+    return held_report
 
 
 def _send_program(
@@ -519,6 +529,7 @@ def _send_program(
     startup_empty: bool = False,
     lifts: _Lifts | None = None,
     feed: float = 0,
+    on_status: Callable[[ControllerStatus, int, int, bool], None] | None = None,
 ) -> ControllerStatus:
     # With no Bf report, use the one-line-at-a-time GRBL protocol.
     reported_rx = serial_buffer[1] if serial_buffer is not None else None
@@ -578,6 +589,10 @@ def _send_program(
                     report = _parse_report(message, motion.scale)
                     holding = phase != "running" and motion_sent and park_position is None
                     status = motion.check(report, holding=holding)
+                    if on_status is not None:
+                        verified_idle = (status.state == "Idle" and poll_sent is not None
+                                         and polled_phase == phase and polled_after_acks)
+                        on_status(status, accepted, sent, verified_idle)
                     if completion is not None and status.state != "Idle":
                         raise GrblError("GRBL reported motion after reaching Idle at the destination.")
                     if phase in ("paused", "parked"):
@@ -691,7 +706,9 @@ def _send_program(
         if not motion_sent:
             raise
         try:
-            _clear_cancelled_plot(link, motion.scale, startup_empty=startup_empty)
+            held = _clear_cancelled_plot(link, motion.scale, startup_empty=startup_empty)
+            if on_status is not None:
+                on_status(motion.check(held, holding=True), accepted, sent, False)
         except GrblError as stop_error:
             raise GrblError(f"Could not clear cancelled plot: {stop_error}") from stop_error
         raise GrblCancelled("Plot stopped. Controller Idle and previous queue cleared.", queue_cleared=True) from exc
@@ -719,6 +736,8 @@ def stream_page(
     on_phase: Callable[[PlotPhase], None] | None = None,
     serial_factory=None,
     pause_at_lift: bool = False,
+    on_trace: Callable[[Trace], None] | None = None,
+    resume: Trace | None = None,
 ) -> ControllerStatus:
     """Plot from the confirmed pen-up XYZ. Progress counts accepted G-code lines.
 
@@ -736,29 +755,111 @@ def stream_page(
         raise GrblError("The page has no strokes to stream.")
     _encode(_page_program(strokes, config, (0, 0)), window)
     configured_reference, _, configured_down = _pen_positions(config)
-    min_x = min(0.0, min(x for stroke in strokes for x, _ in stroke))
-    max_x = max(0.0, max(x for stroke in strokes for x, _ in stroke))
-    min_y = min(0.0, min(y for stroke in strokes for _, y in stroke))
-    max_y = max(0.0, max(y for stroke in strokes for _, y in stroke))
+    start = 0.0
+    if resume is not None:
+        start = resume.cursor
+        try:
+            strokes = portion(strokes, start, resume.limit)
+        except ValueError as exc:
+            raise GrblError("Invalid stroke range for recovery.") from exc
 
     with _connect(config, serial_factory) as link:
         initial, offset, buffer = _initial_status(link, scale, cancel, for_motion=True)
-        x, y, z = initial.wpos
+        if resume is not None:
+            _check_recovery(page, config, resume, initial, offset, locked=True)
+        origin = resume.origin if resume is not None else initial.wpos
+        x, y, z = origin
         config = replace(config, pen_up_mm=z, pen_down_mm=z + (configured_down - configured_reference))
         reference, up, down = _pen_positions(config)
-        end = _add((float(_xy_number(x)), float(_xy_number(y)), reference), offset)
-        motion = _Motion(
-            offset, scale, initial.mpos, end,
-            (min_x, -max_y, min(0.0, up - z)),
-            (max_x, -min_y, max(0.0, down - z)),
-        )
+        end = (float(_xy_number(x)), float(_xy_number(y)), reference)
+        motion = _bounds(initial, offset, scale, end, origin, strokes, up, down)
         lifts = {} if pause_at_lift and pause is not None else None
         commands = _encode(_page_program(strokes, config, (x, y), lifts), window)
+        if lifts is not None:
+            lifts[5] = ((*initial.wpos[:2], up), ())
         startup_empty = cancel is not None and set(link.request(b"$N\n", cancel)) == {"$N0=", "$N1="}
+        observe = None
+        if on_trace is not None:
+            tracker = PathTracker(strokes, start, origin, offset, initial.wpos, up, down)
+
+            def observe(status, accepted, sent, verified_idle=False):
+                on_trace(tracker.observe(status.wpos, accepted, sent, verified_idle))
+
+            observe(initial, 0, 0)
         return _send_program(
             link, commands, window, motion, serial_buffer=buffer, cancel=cancel, on_progress=on_progress,
             pause=pause, on_phase=on_phase, startup_empty=startup_empty, lifts=lifts, feed=config.feed_mm_min,
+            on_status=observe,
         )
+
+
+def _bounds(initial, offset, scale, end, origin, strokes, up, down):
+    x, y, _ = origin
+    a, b, c = initial.wpos
+    low = [min(a, end[0]), min(b, end[1]), min(c, end[2], up)]
+    high = [max(a, end[0]), max(b, end[1]), max(c, end[2], down)]
+    for stroke in strokes:
+        for dx, dy in stroke:
+            low[0], high[0] = min(low[0], x+dx), max(high[0], x+dx)
+            low[1], high[1] = min(low[1], y-dy), max(high[1], y-dy)
+    return _Motion(offset, scale, initial.mpos, _add(end, offset),
+                   _subtract(low, initial.wpos), _subtract(high, initial.wpos))
+
+
+def _check_recovery(page, config, trace, initial, offset, *, locked):
+    if not all(math.isfinite(v) for v in (*trace.origin, *trace.offset, *trace.actual)):
+        raise GrblError("Invalid recovery position.")
+    if not _near(trace.offset, offset, _OFFSET_TOL):
+        raise GrblError("Recovery offset changed.")
+    if locked and not _near(trace.actual, initial.wpos):
+        raise GrblError("Recovery position changed.")
+    ox, oy, oz = trace.origin
+    ref, _, down = _pen_positions(config)
+    for x, y, z in (initial.wpos, trace.actual):
+        dx, dy = x - ox, oy - y
+        px, py = dx + page.origin_mm[0], dy + page.origin_mm[1]
+        tol = _ENVELOPE_TOL
+        if not (-tol <= px <= page.width_mm + tol and -tol <= py <= page.height_mm + tol
+                and abs(dx) <= config.travel_x_mm + tol and abs(dy) <= config.travel_y_mm + tol
+                and -MAX_PEN_LIFT_MM - tol <= z - oz <= down - ref + tol):
+            raise GrblError("Recovery position outside the motion envelope.")
+
+
+def reposition(page: Page, config: GrblConfig, trace: Trace, *, target: Literal["home", "break", "seek"],
+               confirmed=False, cancel=None, serial_factory=None) -> ControllerStatus:
+    """Return to the reference corner or position above ink. Never lower onto paper."""
+    if confirmed is not True or target not in ("home", "break", "seek"):
+        raise GrblError("Confirm the recovery move first.")
+    _check_cancel(cancel)
+    strokes = _page_strokes(page, config)
+    if not strokes or not 0 <= trace.cursor <= trace.limit <= len(strokes):
+        raise GrblError("Invalid stroke range for recovery.")
+    scale, window = _report_scale(config), _window(config)
+    ox, oy, oz = trace.origin
+    ref, _, down = _pen_positions(config)
+    reference, up, _ = _pen_positions(replace(config, pen_up_mm=oz, pen_down_mm=oz + down - ref))
+    if target == "home":
+        x, y = ox, oy
+    elif target == "break":
+        x, y = trace.actual[:2]
+    else:
+        i = int(trace.cursor)
+        dx, dy = (tail(strokes[i], trace.cursor-i)[0] if i < len(strokes) else strokes[-1][-1])
+        x, y = ox+dx, oy-dy
+    zfeed = _feed_word(config.z_feed_mm_min)
+    lift = f"G1G90 Z{_number(up, decimal=True)}{zfeed}"
+    lines = ["G21", "G90", lift, lift, f"G90G0 X{_xy_number(x)}Y{_xy_number(y)}"]
+    if target == "home" and reference != up:
+        lines.append(f"G1G90 Z{_number(reference, decimal=True)}{zfeed}")
+    end = (x, y, reference if target == "home" else up)
+    commands = _encode(tuple(lines), window)
+    with _connect(config, serial_factory) as link:
+        initial, offset, buffer = _initial_status(link, scale, cancel, for_motion=True)
+        _check_recovery(page, config, trace, initial, offset, locked=target == "seek")
+        motion = _bounds(initial, offset, scale, end, trace.origin, (), up, end[2])
+        startup_empty = cancel is not None and set(link.request(b"$N\n", cancel)) == {"$N0=", "$N1="}
+        return _send_program(link, commands, window, motion, serial_buffer=buffer, cancel=cancel,
+                             startup_empty=startup_empty)
 
 
 def jog_xy(config: GrblConfig, dx_mm: float, dy_mm: float, *, confirmed: bool = False) -> ControllerStatus:

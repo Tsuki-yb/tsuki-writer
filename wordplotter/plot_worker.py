@@ -29,7 +29,7 @@ def _configure_writer_thread():
         kernel.SetThreadInformation(thread, 3, state, ctypes.sizeof(state))
 
 
-def _write_page(page, config, cancel, pause, progress, connection, serial_factory):
+def _write_page(page, config, cancel, pause, progress, connection, serial_factory, sample, resume):
     parent = mp.parent_process()
     next_check = 0.0
 
@@ -49,13 +49,21 @@ def _write_page(page, config, cancel, pause, progress, connection, serial_factor
         progress[1] = total
         progress[0] = done
 
+    def publish(trace):
+        # A single overwriteable snapshot keeps slow or hidden windows out of
+        # the serial loop. Odd sequence numbers denote an incomplete write.
+        sample[0] += 1
+        sample[1:] = (*trace.origin, *trace.offset, *trace.actual, trace.cursor, trace.limit)
+        sample[0] += 1
+
     with connection:
         try:
             _configure_writer_thread()
             status = grbl.stream_page(
                 page, config, confirmed=True, cancel=cancelled, pause=pause, pause_at_lift=True,
                 on_progress=acknowledge, on_phase=lambda phase: connection.send(("phase", phase)),
-                serial_factory=serial_factory,
+                serial_factory=serial_factory, resume=resume,
+                on_trace=publish if sample is not None else None,
             )
         except grbl.GrblCancelled as exc:
             connection.send(("cancelled", (str(exc), exc.queue_cleared)))
@@ -65,16 +73,32 @@ def _write_page(page, config, cancel, pause, progress, connection, serial_factor
             connection.send(("done", status))
 
 
-def stream_page(page, config, *, confirmed, cancel, pause, on_progress, on_phase, serial_factory=None):
+def stream_page(page, config, *, confirmed, cancel, pause, on_progress, on_phase, serial_factory=None,
+                on_trace=None, resume=None):
     """Supervise a single writer. Only transitions and the result go over the pipe."""
     if confirmed is not True:
         raise grbl.GrblError("Confirm the pen is aligned before streaming.")
     ctx = mp.get_context("spawn")
     progress = ctx.RawArray("i", 2)
+    sample = ctx.RawArray("d", 12) if on_trace is not None else None
+    sequence = 0
+
+    def notify():
+        nonlocal sequence
+        if sample is None:
+            return
+        version = int(sample[0])
+        if version == sequence or version % 2:
+            return
+        values = tuple(sample[1:])
+        if version == sample[0]:
+            sequence = version
+            on_trace(grbl.Trace(values[:3], values[3:6], values[6:9], values[9], int(values[10])))
+
     receive, send = ctx.Pipe(duplex=False)
     writer = ctx.Process(
         target=_write_page, name="TsukiWriter-Serial",
-        args=(page, config, cancel, pause, progress, send, serial_factory),
+        args=(page, config, cancel, pause, progress, send, serial_factory, sample, resume),
     )
     with receive:
         try:
@@ -87,6 +111,7 @@ def stream_page(page, config, *, confirmed, cancel, pause, on_progress, on_phase
             while True:
                 ready = receive.poll(.075)
                 message = receive.recv() if ready else None
+                notify()
                 accepted = progress[0]
                 if accepted != last:
                     on_progress(accepted, progress[1])
@@ -104,6 +129,7 @@ def stream_page(page, config, *, confirmed, cancel, pause, on_progress, on_phase
                     raise grbl.GrblCancelled(value[0], queue_cleared=value[1])
                 raise grbl.GrblError(value)
         except EOFError as exc:
+            notify()
             raise grbl.GrblError("Serial writer exited unexpectedly. Check the controller before restarting.") from exc
         finally:
             if not finished and writer.is_alive():

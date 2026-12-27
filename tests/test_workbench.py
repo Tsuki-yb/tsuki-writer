@@ -154,7 +154,7 @@ class WorkbenchTests(TestCase):
         application = QApplication.instance() or QApplication([])
         plots = []
 
-        def plot(page, config, *, confirmed, cancel, pause, on_phase, on_progress):
+        def plot(page, config, *, confirmed, cancel, pause, on_phase, on_progress, on_trace, resume):
             plots.append((page, config, confirmed))
             on_phase("running")
             if len(plots) == 1:
@@ -214,7 +214,7 @@ class WorkbenchTests(TestCase):
     def test_stop_releases_controls_after_queue_is_cleared(self):
         application = QApplication.instance() or QApplication([])
 
-        def plot(_page, _config, *, confirmed, cancel, pause, on_phase, on_progress):
+        def plot(_page, _config, *, confirmed, cancel, pause, on_phase, on_progress, on_trace, resume):
             on_phase("running")
             if cancel.wait(2):
                 raise GrblCancelled("Plot stopped. Controller Idle.", queue_cleared=True)
